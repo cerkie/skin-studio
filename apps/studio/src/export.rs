@@ -33,20 +33,31 @@ pub struct ExportWin {
     pub name: String,
     pack: (usize, u64),
     unsaved: bool,
+    /// When exporting followpoints into an open osu!lazer working copy, offer to pack it as an .osk right after.
+    pub pack_after: bool,
 }
 
 impl ExportWin {
-    /// Opens the window for the followpoint frames, offering the folders exported to before and the folders of the skins found.
-    pub fn show(&mut self, recent: &[String], skins: &[(String, String)]) {
-        let tmp = std::env::temp_dir();
+    /// Opens the window for the followpoint frames, offering the currently open skin (even if it is a lazer working copy),
+    /// the folders exported to before, and the folders of the skins found.
+    pub fn show(&mut self, recent: &[String], skins: &[(String, String)], open_skin: Option<(String, PathBuf)>) {
+        let work = game::work_dir();
         let mut places = recent_places(recent);
+        if let Some((label, p)) = open_skin {
+            if p.is_dir() {
+                places.retain(|(_, q, _)| q != &p);
+                let tag = if p.starts_with(&work) { "Open (lazer)" } else { "Open" };
+                places.insert(0, (label, p, tag));
+            }
+        }
         // the skins that are folders of their own (lazer's skins live in its database: what is listed for them is a copy)
         for (label, p) in skins {
             let p = PathBuf::from(p);
-            if p.is_dir() && !p.starts_with(&tmp) && !places.iter().any(|(_, q, _)| q == &p) {
+            if p.is_dir() && !p.starts_with(&work) && !places.iter().any(|(_, q, _)| q == &p) {
                 places.push((label.clone(), p, "Skin"));
             }
         }
+        self.pack_after = false;
         self.start(What::Followpoints, places);
     }
 
@@ -272,6 +283,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
     let (existing, has_ini) = st.export.seen.as_ref().map(|(_, n, ini)| (*n, *ini)).unwrap_or((0, false));
     let mut close = false;
     let mut go = None;
+    let mut save_first = false;
     let frame = egui::Frame::new().fill(BACKGROUND4).stroke(Stroke::new(1.0, Color32::from_white_alpha(24))).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(PAD as i8));
     let resp = egui::Modal::new(root.scope_id().with("export-window")).frame(frame).backdrop_color(Color32::TRANSPARENT).show(root.ctx(), |ui| {
         ui.set_width(w);
@@ -320,12 +332,18 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
 
         // ---- what else happens
         caption(ui, w, "Options");
+        let is_lazer_copy = st.export.dest.as_ref().is_some_and(|d| d.starts_with(game::work_dir()));
         rows(ui, w, |ui| match what {
             What::Followpoints => {
-                th::switch_row(ui, "exp-clean", "Remove the frames an earlier, longer animation left", &mut st.cfg.export_clean);
+                th::tipped(ui, "Deletes higher-numbered followpoint-N.png files left over from a previous export with more frames.", |ui| {
+                    th::switch_row(ui, "exp-clean", "Delete leftover followpoint frames", &mut st.cfg.export_clean)
+                });
                 // (only a folder with a skin.ini has a frame rate to set)
                 if has_ini {
                     th::switch_row(ui, "exp-fps", &format!("Write AnimationFramerate: {fps} into skin.ini"), &mut st.cfg.export_set_fps);
+                }
+                if is_lazer_copy && st.skin_ed.dir.as_ref() == st.export.dest.as_ref() {
+                    th::switch_row(ui, "exp-pack", "Open .osk export next to import into osu!lazer", &mut st.export.pack_after);
                 }
                 th::switch_row(ui, "exp-open", "Open the folder when done", &mut st.cfg.export_open);
             }
@@ -356,7 +374,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
                     s += &format!(" The {name} in the folder now is replaced.");
                 }
                 if st.export.unsaved {
-                    s += " Edits that are not saved yet are not in it: save them first.";
+                    s += " You have unsaved edits in the skin editor: use Save all & Export to include them.";
                 }
                 s
             }
@@ -365,16 +383,37 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         ui.add_space(16.0);
         let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
         let bw = 120.0;
-        let export_r = Rect::from_min_size(Pos2::new(bar.right() - bw, bar.top()), Vec2::new(bw, 32.0));
-        let cancel_r = Rect::from_min_size(Pos2::new(export_r.left() - 10.0 - bw, bar.top()), Vec2::new(bw, 32.0));
         let can = st.export.dest.is_some() && (what == What::Skin || frames > 0);
-        if ui.put(cancel_r, |ui: &mut Ui| th::button_fixed(ui, bw, "Cancel", Kind::Dark, true)).clicked() {
-            close = true;
-        }
-        if ui.put(export_r, |ui: &mut Ui| th::button_fixed(ui, bw, "Export", Kind::Accent, can)).clicked() && can {
-            go = st.export.dest.clone();
+        if what == What::Skin && st.export.unsaved {
+            let sbw = 156.0;
+            let save_r = Rect::from_min_size(Pos2::new(bar.right() - sbw, bar.top()), Vec2::new(sbw, 32.0));
+            let export_r = Rect::from_min_size(Pos2::new(save_r.left() - 8.0 - bw, bar.top()), Vec2::new(bw, 32.0));
+            let cancel_r = Rect::from_min_size(Pos2::new(export_r.left() - 8.0 - 96.0, bar.top()), Vec2::new(96.0, 32.0));
+            if ui.put(cancel_r, |ui: &mut Ui| th::button_fixed(ui, 96.0, "Cancel", Kind::Dark, true)).clicked() {
+                close = true;
+            }
+            if ui.put(export_r, |ui: &mut Ui| th::button_fixed(ui, bw, "Export as-is", Kind::Dark, can)).clicked() && can {
+                go = st.export.dest.clone();
+            }
+            if ui.put(save_r, |ui: &mut Ui| th::button_fixed(ui, sbw, "Save all & Export", Kind::Accent, can)).clicked() && can {
+                st.export.unsaved = false;
+                go = st.export.dest.clone();
+                save_first = true;
+            }
+        } else {
+            let export_r = Rect::from_min_size(Pos2::new(bar.right() - bw, bar.top()), Vec2::new(bw, 32.0));
+            let cancel_r = Rect::from_min_size(Pos2::new(export_r.left() - 10.0 - bw, bar.top()), Vec2::new(bw, 32.0));
+            if ui.put(cancel_r, |ui: &mut Ui| th::button_fixed(ui, bw, "Cancel", Kind::Dark, true)).clicked() {
+                close = true;
+            }
+            if ui.put(export_r, |ui: &mut Ui| th::button_fixed(ui, bw, "Export", Kind::Accent, can)).clicked() && can {
+                go = st.export.dest.clone();
+            }
         }
     });
+    if save_first {
+        let _ = st.with_editor(|ed, h| ed.save_all(h));
+    }
     if let Some(dir) = go {
         match what {
             What::Followpoints => st.export_to(dir),

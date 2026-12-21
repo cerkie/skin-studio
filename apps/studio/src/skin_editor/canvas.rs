@@ -47,12 +47,26 @@ pub(super) fn zoom_step(pct: f32, up: bool) -> f32 {
 }
 
 pub(super) fn canvas(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
+    if ed.live_preview && ed.dir.is_some() {
+        live_preview_canvas(ui, ed, h);
+        return;
+    }
+    if ed.page == SkinPage::Sounds {
+        crate::skin_sounds::sounds_canvas(ui, ed, h);
+        return;
+    }
     if ed.page == SkinPage::Create {
         creator_canvas(ui, ed);
         return;
     }
     let full = ui.max_rect();
     if ed.result.is_none() && ed.source.is_none() {
+        if ed.dir.is_some() {
+            let r = Rect::from_min_size(Pos2::new(full.right() - 108.0, full.top() + 10.0), Vec2::new(96.0, 30.0));
+            if th::pill(ui, r, "sk-live-empty", "In-game", false, true, "Preview this skin (with unsaved edits and skin.ini changes) live in gameplay") {
+                ed.live_preview = true;
+            }
+        }
         empty_canvas(ui, ed, h, full);
         return;
     }
@@ -140,15 +154,24 @@ pub(super) fn canvas(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
             let lw = ui.painter().layout_no_wrap(label.clone(), FontId::new(13.5, th::semibold()), CONTENT1).size().x + 12.0;
             if x.get() + 6.0 + 2.0 * 30.0 + lw + 12.0 <= bar.right() - 12.0 {
                 x.set(x.get() + 6.0);
-                if pill(ui, place(30.0), "‹", false, "The frame before (,)") || ui.input(|i| i.key_pressed(egui::Key::Comma)) {
+                let unfocused = ui.ctx().memory(|m| m.focused().is_none());
+                let prev_k = unfocused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Comma));
+                if pill(ui, place(30.0), "‹", false, "The frame before (,)") || prev_k {
                     go_to = Some(frames[(k + frames.len() - 1) % frames.len()].clone());
                 }
                 let lr = place(lw);
                 ui.painter().text(lr.center(), Align2::CENTER_CENTER, label, FontId::new(13.5, th::semibold()), CONTENT2);
-                if pill(ui, place(30.0), "›", false, "The next frame (.)") || ui.input(|i| i.key_pressed(egui::Key::Period)) {
+                let next_k = unfocused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Period));
+                if pill(ui, place(30.0), "›", false, "The next frame (.)") || next_k {
                     go_to = Some(frames[(k + 1) % frames.len()].clone());
                 }
             }
+        }
+    }
+    if ed.dir.is_some() {
+        let live_r = Rect::from_min_size(Pos2::new(bar.right() - 96.0, bar.top() + 7.0), Vec2::new(84.0, 30.0));
+        if live_r.left() > x.get() + 6.0 && th::pill(ui, live_r, "sk-live-btn", "In-game", false, true, "Preview unsaved edits, skin.ini, Create and Mix live in gameplay") {
+            ed.live_preview = true;
         }
     }
     if let Some(p) = go_to {
@@ -156,7 +179,6 @@ pub(super) fn canvas(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
             let _ = ed.open_picture(&p, Some(&tx));
         }
     }
-
     // --- the picture
     let Some(after) = ed.result.clone().or_else(|| ed.source.clone()) else {
         ui.painter().rect_filled(area, 0.0, BACKGROUND6);
@@ -272,7 +294,46 @@ pub(super) fn canvas(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
     ui.painter().text(Pos2::new(status_bar.left() + 16.0, status_bar.center().y), Align2::LEFT_CENTER, name + &rest, info_font, CONTENT2);
 }
 
-/// Live canvas when on the `Create` tab: renders the procedural SDF element with optional osu! alignment guides and combo-color tint preview.
+/// Live in-game preview inside the skin editor canvas: renders a compact top bar and leaves `area` transparent so the
+/// 480 Hz wgpu gameplay preview renders directly behind it with unsaved edits / skin.ini / Create applied in-memory.
+fn live_preview_canvas(ui: &mut Ui, ed: &mut SkinEditor, h: &Host) {
+    let full = ui.max_rect();
+    let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), 44.0));
+    let area = Rect::from_min_max(Pos2::new(full.left(), bar.bottom()), full.max);
+    ui.painter().rect_filled(bar, 0.0, BACKGROUND5);
+    let x = std::cell::Cell::new(bar.left() + 12.0);
+    let place = |w: f32| {
+        let r = Rect::from_min_size(Pos2::new(x.get(), bar.top() + 7.0), Vec2::new(w, 30.0));
+        x.set(x.get() + w + 6.0);
+        r
+    };
+    if th::pill(ui, place(68.0), "sk-live-pic", "Picture", false, true, "Back to the picture / element canvas") {
+        ed.live_preview = false;
+    }
+    let _ = th::pill(ui, place(76.0), "sk-live-on", "In-game", true, true, "Live gameplay preview with unsaved skin edits");
+    x.set(x.get() + 8.0);
+    if th::pill(ui, place(88.0), "sk-live-play", "Play / Pause", false, true, "Toggle playback") {
+        ed.live_action = Some(LiveAction::TogglePlay);
+    }
+    if th::pill(ui, place(96.0), "sk-live-map", "Random map", false, true, "Load another random map (F2)") {
+        ed.live_action = Some(LiveAction::NewMap);
+    }
+    if th::pill(ui, place(96.0), "sk-live-spin", "Next spinner", false, true, "Jump right before the next spinner") {
+        ed.live_action = Some(LiveAction::NextSpinner);
+    }
+    x.set(x.get() + 6.0);
+    if x.get() + 52.0 <= bar.right() - 12.0 && th::pill(ui, place(52.0), "sk-live-hud", "HUD", h.cfg.show_hud, true, "Show or hide judgements and HUD") {
+        ed.live_action = Some(LiveAction::ToggleHud);
+    }
+    let note = if ed.dirty || ed.ini.dirty || ed.page == SkinPage::Create { "Live unsaved preview" } else { "Live skin preview" };
+    let nf = FontId::new(12.5, th::light());
+    let nw = ui.painter().layout_no_wrap(note.into(), nf.clone(), LIGHT3).size().x;
+    if x.get() + nw + 16.0 <= bar.right() {
+        ui.painter().text(Pos2::new(bar.right() - 14.0, bar.center().y), Align2::RIGHT_CENTER, note, nf, LIGHT3);
+    }
+    ed.live_viewport = Some(area);
+}
+
 fn creator_canvas(ui: &mut Ui, ed: &mut SkinEditor) {
     let full = ui.max_rect();
     let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), 44.0));
@@ -291,56 +352,57 @@ fn creator_canvas(ui: &mut Ui, ed: &mut SkinEditor) {
     let pill = |ui: &mut Ui, r: Rect, label: &str, on: bool, tip: &str| -> bool {
         th::pill(ui, r, &format!("cr-p-{label}"), label, on, true, tip)
     };
-    let zooms: [(&str, f32); 4] = [("100%", 1.0 / ppp), ("200%", 2.0 / ppp), ("400%", 4.0 / ppp), ("800%", 8.0 / ppp)];
+    let zooms: [(&str, f32); 5] = [("Fit", 0.0), ("100%", 1.0 / ppp), ("200%", 2.0 / ppp), ("400%", 4.0 / ppp), ("800%", 8.0 / ppp)];
+    let zoom_now = zooms.iter().find(|(_, z)| (ed.zoom - z).abs() < 1e-3).map(|(l, _)| l.to_string()).unwrap_or_else(|| format!("{:.0}%", ed.zoom * ppp * 100.0));
+    let zl = format!("Zoom: {zoom_now}");
+    let zr = place(th::menu_chip_width(ui, &zl));
+    let zresp = th::menu_chip(ui, zr, "cr-zoom", &zl, "Canvas pixel zoom (scroll wheel zooms; F or 0 fits, 1 is 100%)");
+    egui::Popup::menu(&zresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(4.0).show(|ui| {
+        ui.set_width(170.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for (label, z) in zooms {
+            if crate::ui::menu_row(ui, label, if label == "Fit" { "F" } else if label == "100%" { "1" } else { "" }, "Show at this zoom", true) {
+                ed.zoom = z;
+                ed.pan = Vec2::ZERO;
+                ui.close();
+            }
+        }
+    });
+    let backs: [(Bg, &str); 4] = [(Bg::Dark, "Black"), (Bg::Grey, "Gray"), (Bg::Light, "Light"), (Bg::Check, "Checker")];
+    let bname = backs.iter().find(|(b, _)| *b == ed.bg).map(|(_, l)| *l).unwrap_or("Black");
+    let bl = [format!("Background: {bname}"), bname.to_string()].into_iter().find(|l| x.get() + th::menu_chip_width(ui, l) <= bar.right() - 12.0);
+    if let Some(bl) = bl {
+        let br = place(th::menu_chip_width(ui, &bl));
+        let bresp = th::menu_chip(ui, br, "cr-back", &bl, "Canvas background");
+        egui::Popup::menu(&bresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(4.0).show(|ui| {
+            ui.set_width(150.0);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for (b, label) in backs {
+                if crate::ui::menu_row(ui, label, "", "Canvas background", true) {
+                    ed.bg = b;
+                    ui.close();
+                }
+            }
+        });
+    }
+    x.set(x.get() + 6.0);
+    if x.get() + 56.0 <= bar.right() - 12.0 && pill(ui, place(56.0), "Boost", ed.boost, "Amplify dark tones and banding on screen") {
+        ed.boost = !ed.boost;
+        ed.creator_tex = None;
+    }
+    if x.get() + 62.0 <= bar.right() - 12.0 && pill(ui, place(62.0), "Guides", ed.creator.guides, "Toggle osu! center crosshair and size guide") {
+        ed.creator.guides = !ed.creator.guides;
+    }
     let is_tinted_kind = ed.creator.doc.kind.is_combo_tinted();
-    #[derive(Clone, Copy)]
-    enum CPill { Fit, Zoom(usize), Back(Bg, &'static str), Boost, Guides, ComboTint }
-    let mut pills: Vec<(CPill, f32, u8, f32)> = vec![
-        (CPill::Fit, 44.0, 0, 0.0),
-        (CPill::Zoom(0), 52.0, 2, 0.0),
-        (CPill::Zoom(1), 52.0, 3, 0.0),
-        (CPill::Zoom(2), 52.0, 4, 0.0),
-        (CPill::Zoom(3), 52.0, 5, 0.0),
-        (CPill::Back(Bg::Dark, "Black"), 52.0, 1, 12.0),
-        (CPill::Back(Bg::Grey, "Gray"), 52.0, 1, 0.0),
-        (CPill::Back(Bg::Light, "Light"), 52.0, 1, 0.0),
-        (CPill::Back(Bg::Check, "Check"), 56.0, 1, 0.0),
-        (CPill::Boost, 56.0, 2, 12.0),
-        (CPill::Guides, 62.0, 0, 6.0),
-    ];
-    if is_tinted_kind {
-        pills.push((CPill::ComboTint, 88.0, 0, 6.0));
-    }
-    let fits = |p: &Vec<(CPill, f32, u8, f32)>| p.iter().map(|q| q.1 + 6.0 + q.3).sum::<f32>() + 48.0 <= bar.width();
-    while !fits(&pills) {
-        let Some(k) = pills.iter().enumerate().filter(|(_, q)| q.2 > 0).max_by_key(|(_, q)| q.2).map(|(k, _)| k) else { break };
-        pills.remove(k);
-    }
     let combos: Vec<[u8; 3]> = if ed.ini.combos.is_empty() {
         vec![[255, 192, 0], [0, 202, 0], [18, 124, 255], [242, 24, 57]]
     } else {
         ed.ini.combos.clone()
     };
     let tint_rgb = combos[ed.creator.combo_idx % combos.len()];
-    for (pk, w, _, gap) in pills {
-        x.set(x.get() + gap);
-        let r = place(w);
-        match pk {
-            CPill::Fit => if pill(ui, r, "Fit", ed.zoom == 0.0, "Fit in view (F or 0)") { ed.zoom = 0.0; ed.pan = Vec2::ZERO; },
-            CPill::Zoom(i) => {
-                let (label, z) = zooms[i];
-                if pill(ui, r, label, (ed.zoom - z).abs() < 1e-3, "Show at this pixel zoom") { ed.zoom = z; ed.pan = Vec2::ZERO; }
-            }
-            CPill::Back(b, label) => if pill(ui, r, label, ed.bg == b, "Canvas background") { ed.bg = b; },
-            CPill::Boost => if pill(ui, r, "Boost", ed.boost, "Amplify dark tones and banding on screen") { ed.boost = !ed.boost; ed.creator_tex = None; },
-            CPill::Guides => if pill(ui, r, "Guides", ed.creator.guides, "Toggle osu! center crosshair and size guide") { ed.creator.guides = !ed.creator.guides; },
-            CPill::ComboTint => {
-                if pill(ui, r, "Combo tint", ed.creator.combo_tint, "Preview osu! combo color multiplication without baking it into the PNG") {
-                    ed.creator.combo_tint = !ed.creator.combo_tint;
-                    ed.creator_tex = None;
-                }
-            }
-        }
+    if is_tinted_kind && x.get() + 88.0 <= bar.right() - 12.0 && pill(ui, place(88.0), "Combo tint", ed.creator.combo_tint, "Preview osu! combo color multiplication without baking it into the PNG") {
+        ed.creator.combo_tint = !ed.creator.combo_tint;
+        ed.creator_tex = None;
     }
     if is_tinted_kind && ed.creator.combo_tint && x.get() + 28.0 <= bar.right() - 8.0 {
         let sw = Rect::from_min_size(Pos2::new(x.get() + 2.0, bar.top() + 10.0), Vec2::splat(24.0));
@@ -352,9 +414,18 @@ fn creator_canvas(ui: &mut Ui, ed: &mut SkinEditor) {
             ed.creator_tex = None;
         }
     }
+    if ed.dir.is_some() {
+        let live_r = Rect::from_min_size(Pos2::new(bar.right() - 96.0, bar.top() + 7.0), Vec2::new(84.0, 30.0));
+        if live_r.left() > x.get() + 6.0 && th::pill(ui, live_r, "cr-live-btn", "In-game", false, true, "Preview this element live inside the open skin") {
+            ed.live_preview = true;
+        }
+    }
 
-    // --- stage & rendering
-    let img = ed.creator.ensure_rendered();
+    // --- stage & rendering (runs on a background worker so slider drags stay smooth at 480 Hz)
+    let Some(img) = ed.creator.poll_rendered(&ctx) else {
+        ui.painter().rect_filled(area, 0.0, BACKGROUND6);
+        return;
+    };
     let (iw, ih) = (img.w as f32, img.h as f32);
     let stage = Rect::from_min_max(area.min, Pos2::new(area.right(), (area.bottom() - 30.0).max(area.top() + 1.0)));
     let status_bar = Rect::from_min_max(Pos2::new(area.left(), stage.bottom()), area.max);
@@ -394,7 +465,7 @@ fn creator_canvas(ui: &mut Ui, ed: &mut SkinEditor) {
     }
 
     let apply_tint = is_tinted_kind && ed.creator.combo_tint;
-    let gen_key = ed.creator.render_gen;
+    let gen_key = ed.creator.rendered_gen;
     let tex = if let Some((k, b, at, rgb, t)) = &ed.creator_tex {
         if *k == gen_key && *b == ed.boost && *at == apply_tint && (!apply_tint || *rgb == tint_rgb) {
             t.clone()

@@ -5,7 +5,7 @@
 //! sound gets louder, millisecond by millisecond, in three frequency bands, so kicks, snares and hi-hats all count), and the hit
 //! objects are slid against it: the shift that puts the most objects on onsets is the offset. That is done for the whole map, then
 //! for each red line's stretch of the map within a short distance of the whole map's result (so a stream cannot be matched a
-//! quarter beat off). A result that does not stand out is not used. The hit sounds go on the onsets: by the owner's ear that is
+//! quarter beat off). A result that does not stand out is not used. The hitsounds go on the onsets: by the owner's ear that is
 //! right to within about a millisecond (Rasen Zetsubou (Frey) -13.8 found, -14 to -16 heard; Taketori Hishou (Heilia) -30.3
 //! found, about -30 heard). Putting them later, where the music has swelled to half its energy, was tried and was late by up to 8 ms.
 use game::beatmap::{Beatmap, Kind};

@@ -73,6 +73,8 @@ pub struct LazerMap {
     /// (`BeatmapUserSettings.Offset`), in ms, as lazer adds them to its clock (the online one with a minus sign).
     pub online_offset: f32,
     pub user_offset: f32,
+    pub ar: f32,
+    pub cs: f32,
 }
 
 /// One skin of the lazer database: its name and files as (name, SHA-256).

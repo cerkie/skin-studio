@@ -104,7 +104,7 @@ pub fn default_songs() -> Option<PathBuf> {
 }
 
 /// The newest skin export (`.osk`) from lazer or folder in stable's Skins directory, used as a starting point for
-/// the hit sounds.
+/// the hitsounds.
 pub fn detect_skin() -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for d in skin_dirs("") {
@@ -320,6 +320,17 @@ pub struct Config {
     pub offset_ms: f32,
     pub cursor_scale: f32,
     pub hit_lighting: bool,
+    /// Map background dim in the gameplay preview (0 = full brightness, 1 = pure black; default 1.0).
+    #[serde(default = "default_bg_dim")]
+    pub bg_dim: f32,
+    /// Map background blur in the gameplay preview (0 = sharp, 1 = full blur, matching osu!lazer).
+    #[serde(default)]
+    pub bg_blur: f32,
+    #[serde(default = "yes")]
+    pub show_hud: bool,
+    /// Simulate periodic 100s, 50s, and misses (with combo breaks and HP drops) so all judgement sprites and HUD states can be inspected.
+    #[serde(default)]
+    pub imperfect_play: bool,
     /// The cursor (and its trail) of the gameplay preview is drawn.
     pub show_cursor: bool,
     /// The skin editor keeps the picture where it is on the screen when going between a picture's 1x and @2x (the zoom doubles or
@@ -368,8 +379,8 @@ pub struct Config {
     /// own hitsounds (off by default).
     pub map_colors: bool,
     pub map_hitsounds: bool,
-    /// How loud the music and the hit sounds are, each against the volume (0 to 1), and whether the map's own hit sound volumes
-    /// count (off: every hit sound at full volume).
+    /// How loud the music and the hitsounds are, each against the volume (0 to 1), and whether the map's own hitsound volumes
+    /// count (off: every hitsound at full volume).
     pub music_volume: f32,
     pub hit_volume: f32,
     pub map_hit_volumes: bool,
@@ -379,7 +390,9 @@ pub struct Config {
     pub map_sort: crate::maps::Sort,
     /// The map browser's order turned round.
     pub map_sort_reverse: bool,
-    /// The export window: the folders exported to last (newest first), and its options (remove the frames an earlier, longer
+    /// Favorited map keys (lazer set id or stable folder name) shown with a star in the map browser and filterable with `fav`.
+    #[serde(default)]
+    pub favorite_maps: Vec<String>,
     /// animation left behind; write the frame rate into skin.ini; open the folder afterwards).
     pub export_recent: Vec<String>,
     pub export_clean: bool,
@@ -388,6 +401,12 @@ pub struct Config {
     /// The same for packing a skin into an .osk: the folders packed into last, and whether the .osk is then opened in osu!.
     pub osk_recent: Vec<String>,
     pub osk_import: bool,
+    /// Keep advanced folds expanded by default across all panels.
+    #[serde(default)]
+    pub show_advanced: bool,
+    /// When a map reaches its end: true advances to another random map, false loops the current map.
+    #[serde(default)]
+    pub map_end_random: bool,
 }
 
 impl Default for Config {
@@ -403,6 +422,10 @@ impl Default for Config {
             offset_ms: 0.0,
             cursor_scale: 1.0,
             hit_lighting: false,
+            bg_dim: default_bg_dim(),
+            bg_blur: 0.0,
+            show_hud: true,
+            imperfect_play: false,
             show_cursor: true,
             pair_zoom: true,
             save_1x: true,
@@ -437,18 +460,24 @@ impl Default for Config {
             anim_zoom: 1.0,
             map_sort: crate::maps::Sort::Title,
             map_sort_reverse: false,
+            favorite_maps: Vec::new(),
             export_recent: Vec::new(),
             export_clean: true,
             export_set_fps: false,
             export_open: false,
             osk_recent: Vec::new(),
             osk_import: false,
+            show_advanced: false,
+            map_end_random: false,
         }
     }
 }
-
 fn yes() -> bool {
     true
+}
+
+fn default_bg_dim() -> f32 {
+    1.0
 }
 
 impl Config {
@@ -496,16 +525,49 @@ impl Config {
         self.stars_max = self.stars_max.clamp(self.stars_min, STARS_NO_MAX);
     }
 
+    fn write_atomic(path: &Path, body: &str) {
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, body.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    /// Write config synchronously and atomically (used on app exit so the last change is never dropped).
+    pub fn save_sync(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(f) = config_file() else { return };
+        let Ok(json) = serde_json::to_string_pretty(self) else { return };
+        Self::write_atomic(&f, &json);
+    }
+
     pub fn save(&self) {
         // tests must never touch the real configuration
         if cfg!(test) {
             return;
         }
         let Some(f) = config_file() else { return };
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(f, serde_json::to_string_pretty(self).unwrap_or_default());
+        let Ok(json) = serde_json::to_string_pretty(self) else { return };
+        static TX: std::sync::LazyLock<std::sync::mpsc::Sender<(PathBuf, String)>> = std::sync::LazyLock::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, String)>();
+            let _ = std::thread::Builder::new().name("config-writer".into()).spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    Config::write_atomic(&latest.0, &latest.1);
+                }
+            });
+            tx
+        });
+        let _ = TX.send((f, json));
     }
 }
 

@@ -3,7 +3,7 @@
 use super::{LazerMap, LazerSet, LazerSkin, Library, Stamp};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"SSLIB\x00\x00\x01";
+const MAGIC: &[u8; 8] = b"SSLIB\x00\x00\x02";
 
 fn file() -> PathBuf {
     crate::work_dir().join("lazer-library.bin")
@@ -123,6 +123,8 @@ pub(super) fn save(dir: &Path, stamp: Stamp, lib: &Library) {
         w.opt_i64(m.date_submitted);
         w.f32(m.online_offset);
         w.f32(m.user_offset);
+        w.f32(m.ar);
+        w.f32(m.cs);
     }
     w.u64(lib.skins.len() as u64);
     for s in &lib.skins {
@@ -173,6 +175,8 @@ pub(super) fn load(dir: &Path, stamp: Stamp) -> Option<Library> {
                 date_submitted: r.opt_i64()?,
                 online_offset: r.f32()?,
                 user_offset: r.f32()?,
+                ar: r.f32()?,
+                cs: r.f32()?,
             })
         })
         .collect::<Option<_>>()?;

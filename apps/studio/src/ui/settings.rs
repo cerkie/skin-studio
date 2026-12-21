@@ -109,14 +109,14 @@ const SEARCHABLE: &[(Place, &str)] = {
         (T(Tab::Timing), "Frame rate fps"), (T(Tab::Timing), "Speed"), (T(Tab::Timing), "Total duration"), (T(Tab::Timing), "Time shift"), (T(Tab::Timing), "Make the time shift the base"), (T(Tab::Timing), "Fit the speed to the window"), (T(Tab::Timing), "Appear after"), (T(Tab::Timing), "Disappear at"), (T(Tab::Timing), "Appear / disappear window"), (T(Tab::Timing), "Blank at the end"),
         (T(Tab::Timing), "Fade in"), (T(Tab::Timing), "Fade out"), (T(Tab::Timing), "Copies in a row"), (T(Tab::Timing), "Play forward and back"), (T(Tab::Timing), "Play once"),
         (T(Tab::Look), "Color keys tint"), (T(Tab::Look), "Add a color"), (T(Tab::Look), "Outline"), (T(Tab::Look), "Outline color"), (T(Tab::Look), "Drop shadow"), (T(Tab::Look), "Shadow blur"), (T(Tab::Look), "Debanding"), (T(Tab::Look), "Smooth a banded source image"),
-        (T(Tab::Gameplay), "Skin"), (T(Tab::Gameplay), "Hit sounds"), (T(Tab::Gameplay), "Snaking sliders in out"), (T(Tab::Gameplay), "Hit lighting"), (T(Tab::Gameplay), "Cursor size"), (T(Tab::Gameplay), "Sound"), (T(Tab::Gameplay), "Volume"), (T(Tab::Gameplay), "Music volume"), (T(Tab::Gameplay), "Hit sound volume"), (T(Tab::Gameplay), "Music offset"), (T(Tab::Gameplay), "Automatic offset per map"),
+        (T(Tab::Gameplay), "Skin"), (T(Tab::Gameplay), "Hitsounds"), (T(Tab::Gameplay), "Snaking sliders in out"), (T(Tab::Gameplay), "Hit lighting"), (T(Tab::Gameplay), "HUD & judgements"), (T(Tab::Gameplay), "Imperfect play 100 50 miss"), (T(Tab::Gameplay), "Background dim"), (T(Tab::Gameplay), "Background blur"), (T(Tab::Gameplay), "Cursor size"), (T(Tab::Gameplay), "Sound"), (T(Tab::Gameplay), "Volume"), (T(Tab::Gameplay), "Music volume"), (T(Tab::Gameplay), "Hitsound volume"), (T(Tab::Gameplay), "Music offset"), (T(Tab::Gameplay), "Automatic offset per map"),
         (Settings, "Interface size scale"), (Settings, "Reduce motion animation"),(Settings, "Prefer dedicated GPU graphics"), (Settings, "GPU-accelerated edits graphics"),
     ]
 };
 
 /// A search's query, as the settings' names are matched against it (someone who types "colour" finds the colors too).
 pub(crate) fn search_query(s: &str) -> String {
-    s.trim().to_lowercase().replace("colour", "color")
+    s.trim().to_lowercase().replace("colour", "color").replace("hit sound", "hitsound")
 }
 
 /// One result of a search: what was found, and where it is under it. True when it is clicked.
@@ -338,6 +338,7 @@ fn color_row(ui: &mut Ui, st: &mut Studio, i: usize, k: &engine::keys::Key<[f32;
         let resp = th::put_free(ui, r, egui::TextEdit::singleline(buf).id(rid.with(f)).frame(egui::Frame::NONE).desired_width(w).font(FontId::new(15.0, FontFamily::Proportional)).text_color(CONTENT1).margin(egui::Margin::ZERO));
         let text = buf.clone();
         if resp.changed() {
+            st.motion.remember_coalesced(&st.settings);
             state::edit_color(&mut st.settings, i, f as i32, &text);
             st.edited();
         } else if !resp.has_focus() && text != cur[f] {
@@ -403,7 +404,7 @@ fn tab_finish(ui: &mut Ui, st: &mut Studio) {
     th::tipped(ui, "Rebuilds the gradients of a custom image that was saved in 8 bits. The animation itself is always made without banding.", |ui| toggle(ui, st, "deband_on", "Smooth a banded source image", |s| &mut s.deband_on));
 }
 
-/// How the gameplay preview looks and sounds: the skin and the hit sounds, the gameplay effects and the sound. What plays (the map, the
+/// How the gameplay preview looks and sounds: the skin and the hitsounds, the gameplay effects and the sound. What plays (the map, the
 /// mods, CS and AR) is in the Map menu over the view, the playback speed in the transport bar, and the app's own settings (interface
 /// size, GPU) in the toolbar's Settings menu.
 pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
@@ -428,7 +429,7 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
             st.request_reload(Reload::SameMap);
         }
     }
-    // the hit sounds: the skin's own, another skin's, or one browsed for
+    // the hitsounds: the skin's own, another skin's, or one browsed for
     let names: Vec<String> = std::iter::once("The skin's own".to_string()).chain(listed.iter().cloned()).chain(browse.iter().cloned()).collect();
     let tags: Vec<&str> = std::iter::once("").chain(listed_tags.iter().copied()).chain(["", ""]).collect();
     let (cur, cur_tag) = if st.cfg.sound_skin.is_empty() {
@@ -437,8 +438,8 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
         let shown = st.skins.iter().find(|(_, p)| *p == st.cfg.sound_skin).map(|(l, _)| plain(l)).unwrap_or_else(|| crate::studio::label(&st.cfg.sound_skin));
         (shown, crate::paths::skin_source(&st.cfg.sound_skin))
     };
-    let hit_tip = "Where the hit sounds come from. Argon Pro has none of its own, so with it the game's default hit sounds play.";
-    if let Some(th::Picked::Item(i)) = th::tipped(ui, hit_tip, |ui| th::dropdown_row_tagged(ui, "sound_skin", "Hit sounds", &cur, cur_tag, &names, &tags, None)) {
+    let hit_tip = "Where the hitsounds come from. Argon Pro has none of its own, so with it the game's default hitsounds play.";
+    if let Some(th::Picked::Item(i)) = th::tipped(ui, hit_tip, |ui| th::dropdown_row_tagged(ui, "sound_skin", "Hitsounds", &cur, cur_tag, &names, &tags, None)) {
         match i {
             0 => st.cfg.sound_skin = String::new(),
             i if i <= st.skins.len() => st.cfg.sound_skin = st.skins[i - 1].1.clone(),
@@ -463,12 +464,30 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
         st.cfg.hit_lighting = hl;
         out.hit_lighting = Some(hl);
     }
+    let (mut hud, mut imp) = (st.cfg.show_hud, st.cfg.imperfect_play);
+    let h1 = th::tipped(ui, "Shows the skin's hit judgements (300, 100, 50, miss), combo, score, accuracy, and health bar.", |ui| th::switch_row(ui, "show_hud", "HUD & judgements", &mut hud));
+    let h2 = hud && th::tipped(ui, "Mixes in 100s, 50s, and misses with combo breaks and health drops so you can inspect every judgement sprite.", |ui| th::switch_row(ui, "imperfect_play", "Imperfect play (100 / 50 / miss)", &mut imp));
+    if h1 || h2 {
+        st.cfg.show_hud = hud;
+        st.cfg.imperfect_play = imp;
+        out.hud = Some((hud, imp));
+    }
+    let mut dim = st.cfg.bg_dim;
+    if th::tipped(ui, "How dark the map background is behind the playfield (100% is solid black).", |ui| th::value_slider_def(ui, "bg_dim", "Background dim", &format!("{:.0}%", dim * 100.0), &mut dim, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0))) {
+        st.cfg.bg_dim = dim;
+        out.bg_dim = Some(dim);
+    }
+    let mut blur = st.cfg.bg_blur;
+    if th::tipped(ui, "Blur applied to the map background behind the playfield, like osu!lazer's background blur.", |ui| th::value_slider_def(ui, "bg_blur", "Background blur", &format!("{:.0}%", blur * 100.0), &mut blur, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(0.0))) {
+        st.cfg.bg_blur = blur;
+        out.bg_blur = Some(blur);
+    }
     let mut c = st.cfg.cursor_scale;
     if th::value_slider_def(ui, "cursor", "Cursor size", &format!("{:.0}%", st.cfg.cursor_scale * 100.0), &mut c, (0.5, 2.0), (0.3, 3.0), 0.01, 100.0, Some(1.0)) {
         st.cfg.cursor_scale = c;
-        out.cursor = Some(st.cfg.cursor_scale);
+        out.cursor = Some(c);
     }
-    th::tipped(ui, "Keys: Space pauses (so does a click on the view), Left and Right seek 5 seconds, Up and Down change the volume, F2 plays a random map.", |ui| th::subsection_header(ui, "Sound"));
+    th::tipped(ui, "Keys: Space pauses (so does a click on the view), Left and Right seek 5 s, , and . step 5 ms (Shift: 1 ms; hold to rewind/play), N jumps to next spinner, Up and Down change volume, F2 plays a random map.", |ui| th::subsection_header(ui, "Sound"));
     let mut on = !st.cfg.muted;
     if th::tipped(ui, "Off until you turn it on.", |ui| th::switch_row(ui, "sound", "Sound", &mut on)) {
         st.cfg.muted = !on;
@@ -480,10 +499,10 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
         st.cfg.muted = v <= 0.0;
         out.volume = Some(st.effective_volume());
     }
-    // the music and the hit sounds against each other, both under the volume
+    // the music and the hitsounds against each other, both under the volume
     let (mut mv, mut hv) = (st.cfg.music_volume, st.cfg.hit_volume);
     let m1 = th::value_slider_def(ui, "music_volume", "Music volume", &format!("{:.0}%", mv * 100.0), &mut mv, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0));
-    let m2 = th::value_slider_def(ui, "hit_volume", "Hit sound volume", &format!("{:.0}%", hv * 100.0), &mut hv, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0));
+    let m2 = th::value_slider_def(ui, "hit_volume", "Hitsound volume", &format!("{:.0}%", hv * 100.0), &mut hv, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0));
     if m1 || m2 {
         st.cfg.music_volume = mv;
         st.cfg.hit_volume = hv;
@@ -493,9 +512,9 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
     let mut off = st.cfg.offset_ms.round();
     let off_text = if off == 0.0 { "0 ms".to_string() } else { format!("{off:+.0} ms") };
     let off_tip = if st.cfg.auto_offset {
-        "Moves the song against the map (+ plays it later); hit sounds stay on the objects. The automatic offset lines each song up by itself, so this is only a nudge to taste: 0 plays it as measured."
+        "Moves the song against the map (+ plays it later); hitsounds stay on the objects. The automatic offset lines each song up by itself, so this is only a nudge to taste: 0 plays it as measured."
     } else {
-        "Moves the song against the map (+ plays it later); hit sounds stay on the objects. The clock is put together as osu!lazer's is (its fixed Windows offset, the map's online offset and your own offset of it in lazer), so this is the same as lazer's Audio offset."
+        "Moves the song against the map (+ plays it later); hitsounds stay on the objects. The clock is put together as osu!lazer's is (its fixed Windows offset, the map's online offset and your own offset of it in lazer), so this is the same as lazer's Audio offset."
     };
     if th::tipped(ui, off_tip, |ui| th::value_slider_def(ui, "offset_ms", "Music offset", &off_text, &mut off, (-75.0, 75.0), (-1000.0, 1000.0), 1.0, 1.0, Some(0.0))) {
         st.cfg.offset_ms = off;
@@ -506,7 +525,7 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
     }
     // the offset of each map worked out from its music, on top of the music offset (the map is loaded again so it starts listening)
     let mut auto = st.cfg.auto_offset;
-    let auto_tip = "Experimental. Lines each map's song up with its objects by itself, for each timing section, so the hit sounds land on its beats; the music offset then only nudges it. Off, maps are timed exactly as in osu!lazer and the music offset is lazer's Audio offset.";
+    let auto_tip = "Experimental. Lines each map's song up with its objects by itself, for each timing section, so the hitsounds land on its beats; the music offset then only nudges it. Off, maps are timed exactly as in osu!lazer and the music offset is lazer's Audio offset.";
     if th::tipped(ui, auto_tip, |ui| th::switch_row(ui, "auto_offset", "Automatic offset per map", &mut auto)) {
         st.cfg.auto_offset = auto;
         st.request_reload(Reload::SameMap);
@@ -570,8 +589,16 @@ pub(super) fn settings_menu(ui: &mut Ui, st: &mut Studio) {
 
 /// A row that folds the settings under it away (folded at first); returns whether it is open.
 pub(super) fn fold(ui: &mut Ui, id: &str, label: &str) -> bool {
-    let key = ui.scope_id().with(("fold", id));
-    let mut open = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    fold_default(ui, id, label, false)
+}
+
+/// A collapsible row whose initial open state follows `default_open` (or stays open when `default_open` turns true).
+pub(super) fn fold_default(ui: &mut Ui, id: &str, label: &str, default_open: bool) -> bool {
+    let key = egui::Id::NULL.with(("fold", id));
+    let mut open = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(default_open));
+    if default_open && !open {
+        open = true;
+    }
     let w = ui.available_width() - 22.0;
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0 + th::ROW_GAP), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -613,18 +640,29 @@ pub(super) fn file_menu(ui: &mut Ui, st: &mut Studio) {
         ui.set_width(400.0);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         if menu_row(ui, "New", "", "Start again from the default animation", true) {
-            st.new_settings();
+            if st.dirty {
+                st.confirm = Some(crate::studio::PendingConfirm::NewSettings);
+            } else {
+                st.new_settings();
+            }
             ui.close();
         }
         if menu_row(ui, "Open…", "", "Open a saved settings file", true) {
-            st.pick(PickKind::OpenSettings, How::File);
+            if st.dirty {
+                st.confirm = Some(crate::studio::PendingConfirm::OpenSettings);
+            } else {
+                st.pick(PickKind::OpenSettings, How::File);
+            }
             ui.close();
         }
         if menu_row(ui, "Save", "Ctrl+S", "Save the settings", true) {
             st.save();
             ui.close();
         }
-        // the saved versions of the settings, and settings worked out of existing images (they were under Export)
+        if menu_row(ui, "Save as…", "Ctrl+Shift+S", "Save the settings to a new file", true) {
+            st.save_as();
+            ui.close();
+        }
         ui.add_space(6.0);
         let line = ui.cursor().top();
         ui.painter().line_segment([Pos2::new(ui.max_rect().left() + 6.0, line), Pos2::new(ui.max_rect().right() - 6.0, line)], Stroke::new(1.0, Color32::from_white_alpha(18)));
@@ -659,10 +697,14 @@ pub(crate) fn menu_row(ui: &mut Ui, label: &str, keys: &str, tip: &str, enabled:
     resp.clicked() && enabled
 }
 
-/// "Export": the followpoint images, in the sizes and to the folder its window asks for (the skin editor's is the skin as an .osk,
-/// in the same place).
+/// "Export" on the right edge of the toolbar: followpoint images in Followpoints mode, or the open skin as an .osk in Skin editor mode.
 pub(super) fn export_buttons(ui: &mut Ui, st: &mut Studio) {
-    if th::button(ui, "Export", Kind::Accent, true).on_hover_text("Export the followpoint images: choose the sizes and the folder").clicked() {
+    if st.mode == Mode::Skin {
+        let has_dir = st.skin_ed.dir.is_some();
+        if th::button(ui, "Export", Kind::Accent, has_dir).on_hover_text("Export the skin as an .osk").clicked() {
+            st.export_skin();
+        }
+    } else if th::button(ui, "Export", Kind::Accent, true).on_hover_text("Export the followpoint images: choose the sizes and the folder").clicked() {
         st.export();
     }
 }

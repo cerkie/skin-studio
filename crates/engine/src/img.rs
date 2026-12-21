@@ -40,9 +40,9 @@ const BLUE: usize = 64;
 /// A tile of blue-noise thresholds (0 to 1, each value once), made once by Ulichney's void-and-cluster method on a torus: neighbouring
 /// pixels get thresholds far apart and there is no direction or period in it, so a dithered gradient shows an even fine grain and no
 /// pattern. (Interleaved-gradient noise, used before, has diagonal lines in it that beat against round glows into spirals.)
-static BLUE_TILE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(blue_tile);
+static BLUE_TILE: std::sync::LazyLock<Vec<(f32, f32)>> = std::sync::LazyLock::new(blue_tile);
 
-fn blue_tile() -> Vec<f32> {
+fn blue_tile() -> Vec<(f32, f32)> {
     let n = BLUE * BLUE;
     // the energy one pixel adds around itself: a Gaussian of sigma 1.5 on the torus
     let kernel: Vec<f32> = (0..n)
@@ -99,12 +99,20 @@ fn blue_tile() -> Vec<f32> {
         bump(&mut empty_e, v, -1.0);
         rank[v] = r;
     }
-    rank.iter().map(|&r| (r as f32 + 0.5) / n as f32).collect()
+    // Precompute both the uniform threshold `u` and its triangular TPDF remap `tri` once for the 64x64 tile (zero `sqrt` per pixel).
+    rank.iter()
+        .map(|&r| {
+            let u = (r as f32 + 0.5) / n as f32;
+            let tri = if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() };
+            (u, tri)
+        })
+        .collect()
 }
 
-/// The dither threshold (0 to 1) of pixel (x, y) in the saved files.
-fn blue_at(x: usize, y: usize) -> f32 {
-    BLUE_TILE[(y % BLUE) * BLUE + x % BLUE]
+/// The dither threshold (`u` in 0..1) and its triangular TPDF remap (`tri` in -1..1) of pixel (x, y).
+#[inline(always)]
+fn blue_at(x: usize, y: usize) -> (f32, f32) {
+    BLUE_TILE[(y & (BLUE - 1)) * BLUE + (x & (BLUE - 1))]
 }
 
 /// A premultiplied pixel as straight 8-bit RGBA, rounded for the screen. osu! draws a sprite as `color * alpha + behind * (1 - alpha)`
@@ -127,8 +135,7 @@ pub fn screen_u8(p: [f32; 4], x: usize, y: usize, dither: bool, keep_whole: bool
     if !dither || (keep_whole && whole(a) && c.iter().all(|v| whole(*v))) {
         return [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8, a.round() as u8];
     }
-    let u = blue_at(x, y);
-    let tri = if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() };
+    let (u, tri) = blue_at(x, y);
     // `v` (0 to `top`) dithered to a whole level; a whole level stays (a flat fill gets no noise)
     let dither_to = |v: f32, top: f32| {
         if whole(v) {

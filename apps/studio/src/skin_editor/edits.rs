@@ -121,6 +121,7 @@ pub(super) fn edits_page(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
                 ui.painter().rect_filled(b, CornerRadius::same(5), Color32::from_rgba_unmultiplied(DARK3.r(), DARK3.g(), DARK3.b(), (h * 255.0) as u8));
             }
             draw(ui.painter(), b.center(), th::lerp_c(LIGHT1, CONTENT1, h));
+            th::control(ui, &resp, b, 5, th::named(egui::Role::Button, true, tip));
             resp.clicked()
         };
         let mut clicked_btn = false;
@@ -209,10 +210,9 @@ pub(super) fn edits_page(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
             ed.bufs.clear();
             changed = true;
         }
-        if let Some(k) = th::dropdown_row(ui, "sk-preset-del", "Delete a preset", "Pick preset to remove...", &names) {
-            let removed = ed.presets.remove(k).0;
-            ed.save_presets();
-            *h.status = format!("Deleted preset \"{removed}\"");
+        if let Some(k) = th::dropdown_row(ui, "sk-preset-del", "Delete a preset...", "Pick preset to delete...", &names) {
+            let name = ed.presets[k].0.clone();
+            h.confirm(crate::studio::PendingConfirm::DeletePreset(k, name));
         }
     }
     if !ed.steps.is_empty() {
@@ -320,7 +320,7 @@ pub(super) fn run_batch(ed: &mut SkinEditor, h: &mut Host, targets: Vec<PathBuf>
             if save_1x && in_batch.contains(&p.with_file_name(format!("{}@2x.png", p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()))) {
                 continue;
             }
-            let Ok(img) = edit::load_png(p) else { failed += 1; continue };
+            let Ok(img) = files::load_picture(p) else { failed += 1; continue };
             if img.w <= 1 && img.h <= 1 {
                 skipped += 1;
                 continue;
@@ -335,7 +335,7 @@ pub(super) fn run_batch(ed: &mut SkinEditor, h: &mut Host, targets: Vec<PathBuf>
             }
             record.keep(p);
             let _ = back_up_once(p);
-            if edit::save_png_with(p, &cur, output).is_err() {
+            if files::save_picture(p, &cur, output).is_err() {
                 failed += 1;
                 continue;
             }

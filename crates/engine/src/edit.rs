@@ -675,23 +675,63 @@ pub fn load_png(path: &Path) -> Result<Img, String> {
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Indexed => return Err("indexed pictures could not be expanded".into()),
     };
-    let sample = |i: usize| -> f32 {
-        if wide {
-            u16::from_be_bytes([buf[i * 2], buf[i * 2 + 1]]) as f32 / 65535.0
-        } else {
-            buf[i] as f32 / 255.0
-        }
-    };
-    let mut px = Vec::with_capacity(n);
-    for i in 0..n {
-        let c = |k: usize| sample(i * channels + k);
-        let (r, g, b, a) = match channels {
-            4 => (c(0), c(1), c(2), c(3)),
-            3 => (c(0), c(1), c(2), 1.0),
-            2 => (c(0), c(0), c(0), c(1)),
-            _ => (c(0), c(0), c(0), 1.0),
+    let mut px = vec![[0.0f32; 4]; n];
+    // Specialize the common (bit_depth, channels) cases with multiply-by-reciprocal and rayon row chunks.
+    if !wide {
+        const INV8: f32 = 1.0 / 255.0;
+        let fill = |row_px: &mut [[f32; 4]], row_buf: &[u8]| match channels {
+            4 => {
+                for (dst, s) in row_px.iter_mut().zip(row_buf.chunks_exact(4)) {
+                    let a = s[3] as f32 * INV8;
+                    let ka = a * INV8;
+                    *dst = [s[0] as f32 * ka, s[1] as f32 * ka, s[2] as f32 * ka, a];
+                }
+            }
+            3 => {
+                for (dst, s) in row_px.iter_mut().zip(row_buf.chunks_exact(3)) {
+                    *dst = [s[0] as f32 * INV8, s[1] as f32 * INV8, s[2] as f32 * INV8, 1.0];
+                }
+            }
+            2 => {
+                for (dst, s) in row_px.iter_mut().zip(row_buf.chunks_exact(2)) {
+                    let a = s[1] as f32 * INV8;
+                    let g = s[0] as f32 * INV8 * a;
+                    *dst = [g, g, g, a];
+                }
+            }
+            _ => {
+                for (dst, &s) in row_px.iter_mut().zip(row_buf) {
+                    let g = s as f32 * INV8;
+                    *dst = [g, g, g, 1.0];
+                }
+            }
         };
-        px.push([r * a, g * a, b * a, a]);
+        if n >= PAR_THRESHOLD {
+            px.par_chunks_mut(w).zip(buf.par_chunks(w * channels)).for_each(|(r, b)| fill(r, b));
+        } else {
+            fill(&mut px, &buf[..n * channels]);
+        }
+    } else {
+        const INV16: f32 = 1.0 / 65535.0;
+        let s16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i * 2], b[i * 2 + 1]]) as f32 * INV16;
+        px.par_chunks_mut(w).zip(buf.par_chunks(w * channels * 2)).for_each(|(row_px, row_buf)| {
+            for (x, dst) in row_px.iter_mut().enumerate() {
+                let base = x * channels;
+                let (r, g, b, a) = match channels {
+                    4 => (s16(row_buf, base), s16(row_buf, base + 1), s16(row_buf, base + 2), s16(row_buf, base + 3)),
+                    3 => (s16(row_buf, base), s16(row_buf, base + 1), s16(row_buf, base + 2), 1.0),
+                    2 => {
+                        let v = s16(row_buf, base);
+                        (v, v, v, s16(row_buf, base + 1))
+                    }
+                    _ => {
+                        let v = s16(row_buf, base);
+                        (v, v, v, 1.0)
+                    }
+                };
+                *dst = [r * a, g * a, b * a, a];
+            }
+        });
     }
     Ok(Img { w, h, px })
 }
@@ -755,12 +795,25 @@ pub fn save_png(path: &Path, img: &Img) -> Result<(), String> {
 }
 
 pub fn save_png_with(path: &Path, img: &Img, output: Output) -> Result<(), String> {
+    let rgba = to_rgba8_with(img, output.dither);
+    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.w as u32, img.h as u32);
-    enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    let mut w = enc.write_header().map_err(|e| e.to_string())?;
-    w.write_image_data(&to_rgba8_with(img, output.dither)).map_err(|e| e.to_string())
+    if opaque {
+        // Opaque images (backgrounds, ranking panels) save 25% raw bytes and compress faster as RGB with zero pixel difference.
+        enc.set_color(png::ColorType::Rgb);
+        let mut rgb = Vec::with_capacity(img.px.len() * 3);
+        for p in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&p[..3]);
+        }
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&rgb).map_err(|e| e.to_string())
+    } else {
+        enc.set_color(png::ColorType::Rgba);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&rgba).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

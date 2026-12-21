@@ -3,12 +3,20 @@ use super::*;
 
 impl Studio {
     pub fn save(&mut self) {
+        self.after_save = None;
         match self.path.clone() {
             Some(p) => self.save_to(p),
             None => self.pick(PickKind::SaveSettings, How::Save),
         }
     }
 
+    pub fn save_as(&mut self) {
+        self.after_save = None;
+        self.pick(PickKind::SaveSettings, How::Save);
+    }
+    pub fn has_unsaved_work(&self) -> bool {
+        self.dirty || self.skin_ed.unsaved_count() > 0
+    }
     pub(super) fn save_to(&mut self, p: PathBuf) {
         match save_settings_file(&p, &self.settings) {
             Ok(()) => {
@@ -20,8 +28,23 @@ impl Studio {
                 }
                 self.reload_history();
                 self.status = format!("Saved {}", p.display());
+                if let Some(next) = self.after_save.take() {
+                    match next {
+                        PendingConfirm::Quit => {
+                            if self.has_unsaved_work() {
+                                self.confirm = Some(PendingConfirm::Quit);
+                            } else {
+                                self.quit_confirmed = true;
+                            }
+                        }
+                        PendingConfirm::NewSettings => self.new_settings(),
+                        PendingConfirm::OpenSettings => self.pick(PickKind::OpenSettings, How::File),
+                        _ => {}
+                    }
+                }
             }
             Err(e) => {
+                self.after_save = None;
                 self.status = format!("Could not save the settings: {e}. Choose another place to save them.");
                 self.pick(PickKind::SaveSettings, How::Save);
             }
@@ -45,16 +68,27 @@ impl Studio {
 
     /// Opens the export window.
     pub fn export(&mut self) {
-        self.export.show(&self.cfg.export_recent, &self.skins);
+        let open = self.skin_ed.dir.clone().map(|d| {
+            let name = Some(self.skin_ed.ini.name.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .or_else(|| d.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "Open skin".into());
+            (name, d)
+        });
+        self.export.show(&self.cfg.export_recent, &self.skins, open);
     }
 
     /// Exports the frames into `dir` with the options of the export window, on a worker; the window closes.
     pub fn export_to(&mut self, dir: PathBuf) {
+        let pack_after = self.export.pack_after && self.skin_ed.dir.as_ref() == Some(&dir);
         let s = dir.to_string_lossy().to_string();
         self.cfg.export_recent.retain(|r| r != &s);
         self.cfg.export_recent.insert(0, s);
         self.cfg.export_recent.truncate(4);
         self.export.open = false;
+        if pack_after {
+            self.export_skin();
+        }
         let (clean, open) = (self.cfg.export_clean, self.cfg.export_open);
         let set_fps = self.cfg.export_set_fps && dir.join("skin.ini").is_file();
         let settings = self.settings.clone();
@@ -95,7 +129,7 @@ impl Studio {
         let Some(dir) = self.skin_ed.dir.clone() else { return };
         let name = Some(self.skin_ed.ini.name.trim().to_string()).filter(|n| !n.is_empty()).or_else(|| self.skin_ed.packed_from.as_deref().or(Some(dir.as_path())).and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
         let ed = &self.skin_ed;
-        let unsaved = ed.dirty || ed.ini.dirty || ed.creator.dirty || ed.has_stash();
+        let unsaved = ed.unsaved_count() > 0;
         self.export.show_skin(&self.cfg.osk_recent, name, ed.pack_size(), unsaved);
     }
 
@@ -210,6 +244,9 @@ pub fn export(settings: &Settings, dir: &Path, clean: bool) -> Result<(usize, us
         for (i, f) in frames.iter().enumerate() {
             let name = format!("followpoint-{i}{suffix}.png");
             let path = dir.join(&name);
+            if path.exists() {
+                let _ = crate::skin_editor::back_up_once(&path);
+            }
             match f {
                 Some(img) => write_png(&path, img.w, img.h, &img.to_straight_u8())?,
                 None => write_png(&path, 1, 1, &[0, 0, 0, 0])?,
@@ -221,8 +258,11 @@ pub fn export(settings: &Settings, dir: &Path, clean: bool) -> Result<(usize, us
     if clean {
         for p in crate::export::frame_files(dir) {
             let name = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if !written.contains(&name) && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
+            if !written.contains(&name) {
+                let _ = crate::skin_editor::back_up_once(&p);
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
             }
         }
     }

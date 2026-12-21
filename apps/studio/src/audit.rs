@@ -126,7 +126,7 @@ pub fn frame(ctx: &egui::Context, st: &mut Studio, size: Vec2, sv: &SessionView)
 }
 
 pub fn session() -> SessionView {
-    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into(), auto_offset: Some("Lines this song up with the map at -12 to -18 ms over 3 timing sections.".into()), link: Some("https://osu.ppy.sh/b/1".into()), map_offset: Some(-15.0) }
+    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into(), auto_offset: Some("Lines this song up with the map at -12 to -18 ms over 3 timing sections.".into()), link: Some("https://osu.ppy.sh/b/1".into()), map_offset: Some(-15.0), has_spinner: true }
 }
 
 pub fn sizes() -> Vec<Vec2> {

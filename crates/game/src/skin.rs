@@ -46,6 +46,17 @@ pub enum Style {
     Legacy,
     Argon { pro: bool },
 }
+/// In-memory unsaved overrides applied on top of a `Skin` without writing to disk.
+#[derive(Clone, Debug, Default)]
+pub struct SkinOverlay {
+    /// Element image overrides keyed by lowercase relative path (e.g. `"hitcircle@2x.png"`, `"cursor.png"`):
+    /// `(premultiplied RGBA8, width, height)`.
+    pub images: HashMap<String, (Vec<u8>, u32, u32)>,
+    /// Optional unsaved `skin.ini` override text.
+    pub ini: Option<String>,
+    /// Monotonic revision counter so caches know when the overlay changed.
+    pub rev: u64,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Skin {
@@ -56,8 +67,9 @@ pub struct Skin {
     /// Fallback skins, searched after this one.
     pub fallbacks: Vec<Skin>,
     files: HashMap<String, PathBuf>,
+    /// Optional live in-memory overlay (unsaved edits, skin.ini changes, element creator, mix preview).
+    pub overlay: Option<std::sync::Arc<SkinOverlay>>,
 }
-
 fn index(dir: &Path, base: &Path, out: &mut HashMap<String, PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -132,11 +144,23 @@ impl Skin {
                 let mut df = HashMap::new();
                 index(&def_dir, &def_dir, &mut df);
                 if !df.is_empty() {
-                    fallbacks.push(Skin { style: Style::Legacy, name: "osu! Legacy Default".into(), root: def_dir, ini: Ini::default(), fallbacks: vec![], files: df });
+                    fallbacks.push(Skin { style: Style::Legacy, name: "osu! Legacy Default".into(), root: def_dir, ini: Ini::default(), fallbacks: vec![], files: df, overlay: None });
                 }
             }
         }
-        Ok(Skin { style: Style::Legacy, name, root, ini, fallbacks, files })
+        Ok(Skin { style: Style::Legacy, name, root, ini, fallbacks, files, overlay: None })
+    }
+
+    /// Return a copy of this skin with an in-memory `SkinOverlay` (zero disk writes).
+    pub fn with_overlay(&self, overlay: Option<std::sync::Arc<SkinOverlay>>) -> Skin {
+        let mut s = self.clone();
+        if let Some(ov) = &overlay {
+            if let Some(text) = &ov.ini {
+                s.ini = Ini::parse(text);
+            }
+        }
+        s.overlay = overlay;
+        s
     }
 
     pub fn flag(&self, key: &str, alt: &str, default: bool) -> bool {
@@ -154,6 +178,14 @@ impl Skin {
 
     fn find_own(&self, name: &str) -> Option<(PathBuf, f32)> {
         let n = name.to_lowercase().replace('\\', "/");
+        if let Some(ov) = &self.overlay {
+            for (suffix, ratio) in [("@2x.png", 2.0), (".png", 1.0)] {
+                let k = format!("{n}{suffix}");
+                if ov.images.contains_key(&k) {
+                    return Some((PathBuf::from(format!("__overlay__/{k}")), ratio));
+                }
+            }
+        }
         for (suffix, ratio) in [("@2x.png", 2.0), (".png", 1.0)] {
             if let Some(p) = self.files.get(&format!("{n}{suffix}")) {
                 return Some((p.clone(), ratio));
@@ -161,7 +193,6 @@ impl Skin {
         }
         None
     }
-
     /// Path and image ratio (2 for @2x) of an element, searching fallbacks.
     pub fn find(&self, name: &str) -> Option<(PathBuf, f32)> {
         self.find_own(name).or_else(|| self.fallbacks.iter().find_map(|f| f.find(name)))
@@ -236,6 +267,46 @@ pub struct Sheet {
     cur: (u32, u32, u32),
 }
 
+/// Decode a PNG directly to premultiplied RGBA8 (used by `Sheet::pack` when no downscaling is needed, skipping f32 buffers).
+fn decode_premult_u8(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().ok()?;
+    let mut buf = vec![0u8; r.output_buffer_size()?];
+    let info = r.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let n = (w as usize) * (h as usize);
+    let mut px = Vec::with_capacity(n * 4);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for c in buf[..n * 4].chunks_exact(4) {
+                let a = c[3] as u16;
+                px.extend_from_slice(&[((c[0] as u16 * a + 127) / 255) as u8, ((c[1] as u16 * a + 127) / 255) as u8, ((c[2] as u16 * a + 127) / 255) as u8, c[3]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for c in buf[..n * 3].chunks_exact(3) {
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for c in buf[..n * 2].chunks_exact(2) {
+                let a = c[1] as u16;
+                let g = ((c[0] as u16 * a + 127) / 255) as u8;
+                px.extend_from_slice(&[g, g, g, c[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in &buf[..n] {
+                px.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some((w, h, px))
+}
+
 impl Sheet {
     pub const WIDTH: u32 = 8192;
 
@@ -269,6 +340,11 @@ impl Sheet {
 
     /// Packs `(key, frames)` entries, where each frame is an image file and its ratio, with a shelf packer.
     pub fn pack(entries: &[(String, Vec<(PathBuf, f32)>, Option<f32>)]) -> Sheet {
+        Self::pack_with_overlay(entries, None)
+    }
+
+    /// Packs `(key, frames)` entries, resolving any `"__overlay__/<key>"` virtual paths from `overlay`.
+    pub fn pack_with_overlay(entries: &[(String, Vec<(PathBuf, f32)>, Option<f32>)], overlay: Option<&SkinOverlay>) -> Sheet {
         struct Item {
             key: usize,
             w: u32,
@@ -292,13 +368,43 @@ impl Sheet {
         let items: Vec<Item> = jobs
             .par_iter()
             .filter_map(|&(k, path, fr, ratio)| {
-                let sp = engine::sources::load_png(path).ok()?;
-                let mut img = engine::img::Img { w: sp.w, h: sp.h, px: sp.px.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() };
-                if ratio < fr {
+                if let Some(ov_key) = path.to_str().and_then(|s| s.strip_prefix("__overlay__/")) {
+                    let (src_px, sw, sh) = overlay?.images.get(ov_key)?;
+                    if ratio >= fr {
+                        return Some(Item { key: k, w: *sw, h: *sh, px: src_px.clone() });
+                    }
+                    const INV: f32 = 1.0 / 255.0;
+                    let img = engine::img::Img {
+                        w: *sw as usize,
+                        h: *sh as usize,
+                        px: src_px.chunks_exact(4).map(|c| [c[0] as f32 * INV, c[1] as f32 * INV, c[2] as f32 * INV, c[3] as f32 * INV]).collect(),
+                    };
                     let f = ratio / fr;
-                    let (nw, nh) = (((sp.w as f32 * f).round() as usize).max(1), ((sp.h as f32 * f).round() as usize).max(1));
-                    img = engine::img::resize_area(&img, nw, nh);
+                    let (nw, nh) = (((img.w as f32 * f).round() as usize).max(1), ((img.h as f32 * f).round() as usize).max(1));
+                    let img = engine::img::resize_area(&img, nw, nh);
+                    let mut px = Vec::with_capacity(img.w * img.h * 4);
+                    for p in &img.px {
+                        px.extend_from_slice(&[(p[0] * 255.0 + 0.5) as u8, (p[1] * 255.0 + 0.5) as u8, (p[2] * 255.0 + 0.5) as u8, (p[3] * 255.0 + 0.5) as u8]);
+                    }
+                    return Some(Item { key: k, w: img.w as u32, h: img.h as u32, px });
                 }
+                if ratio >= fr {
+                    // Fast path: no shrink needed -> decode straight to premultiplied RGBA8 without allocating f32 buffers.
+                    let (w, h, px) = decode_premult_u8(path)?;
+                    return Some(Item { key: k, w, h, px });
+                }
+                let mut sp = engine::sources::load_png(path).ok()?;
+                // Premultiply in-place instead of allocating a second Vec<[f32; 4]>.
+                for p in &mut sp.px {
+                    let a = p[3];
+                    p[0] *= a;
+                    p[1] *= a;
+                    p[2] *= a;
+                }
+                let img = engine::img::Img { w: sp.w, h: sp.h, px: sp.px };
+                let f = ratio / fr;
+                let (nw, nh) = (((img.w as f32 * f).round() as usize).max(1), ((img.h as f32 * f).round() as usize).max(1));
+                let img = engine::img::resize_area(&img, nw, nh);
                 let mut px = Vec::with_capacity(img.w * img.h * 4);
                 for p in &img.px {
                     px.extend_from_slice(&[(p[0] * 255.0 + 0.5) as u8, (p[1] * 255.0 + 0.5) as u8, (p[2] * 255.0 + 0.5) as u8, (p[3] * 255.0 + 0.5) as u8]);
@@ -306,7 +412,6 @@ impl Sheet {
                 Some(Item { key: k, w: img.w as u32, h: img.h as u32, px })
             })
             .collect();
-        // tallest first for tidy shelves, but keep per-element frame order via the original index
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(items[i].h));
         let (mut x, mut y, mut shelf_h) = (0u32, 0u32, 0u32);
@@ -375,6 +480,17 @@ pub fn gameplay_entries(skin: &Skin, object_scale: f32, ss: f32) -> Vec<(String,
     let score = skin.ini.get("fonts", "scoreprefix").unwrap_or("score").to_string();
     for d in 0..10 {
         add(&format!("sc{d}"), skin.frames(&format!("{score}-{d}"), "").into_iter().take(1).collect(), one);
+    }
+    for (key, glyph) in [("sc_comma", "comma"), ("sc_dot", "dot"), ("sc_pct", "percent"), ("sc_x", "x")] {
+        add(key, skin.frames(&format!("{score}-{glyph}"), "").into_iter().take(1).collect(), one);
+    }
+    let combo_p = skin.ini.get("fonts", "comboprefix").unwrap_or(&score).to_string();
+    for d in 0..10 {
+        add(&format!("cb{d}"), skin.frames(&format!("{combo_p}-{d}"), "").into_iter().take(1).collect(), one);
+    }
+    add("cb_x", skin.frames(&format!("{combo_p}-x"), "").into_iter().take(1).collect(), one);
+    for n in ["scorebar-bg", "scorebar-colour", "scorebar-marker"] {
+        add(n, skin.frames(n, "-").into_iter().take(1).collect(), one);
     }
     add("sliderfollowcircle", skin.frames("sliderfollowcircle", "-"), Some(object_scale * ss * 1.5 * 2.0));
     for n in ["hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0"] {
@@ -452,9 +568,32 @@ pub fn base_sheet(skin: &Skin, cs: f32, ss: f32) -> Sheet {
         crate::argon::add_to_sheet(&mut s, scale, ss);
         s
     } else {
-        let mut sheet = Sheet::pack(&gameplay_entries(skin, scale, ss));
+        let mut sheet = Sheet::pack_with_overlay(&gameplay_entries(skin, scale, ss), skin.overlay.as_deref());
         add_legacy_defaults(&mut sheet, scale, ss);
         sheet
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn skin_overlay_overrides_image_and_ini_without_disk_writes() {
+        let dir = std::env::temp_dir().join(format!("ss-ov-skin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("skin.ini"), "[General]\nName: Base\nVersion: 2.5\n[Colours]\nCombo1: 10,20,30\n").unwrap();
+        let skin = Skin::open(&dir).unwrap();
+        let mut ov = SkinOverlay { rev: 1, ..Default::default() };
+        ov.ini = Some("[General]\nName: Live\nVersion: 2.7\n[Colours]\nCombo1: 200,100,50\n".into());
+        ov.images.insert("cursor@2x.png".into(), (vec![255u8; 8 * 8 * 4], 8, 8));
+        let live = skin.with_overlay(Some(std::sync::Arc::new(ov)));
+        assert_eq!(live.combo_colors(), vec![[200.0, 100.0, 50.0]]);
+        let sheet = base_sheet(&live, 4.0, 2.0);
+        let cur = sheet.get("cursor").expect("overlay cursor packed");
+        assert_eq!((cur.frames[0].w, cur.frames[0].h), (8, 8));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

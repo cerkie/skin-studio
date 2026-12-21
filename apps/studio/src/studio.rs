@@ -66,6 +66,7 @@ pub enum PickKind {
     /// The picture of layer `n` of the element creator, and the font file of a text layer.
     CreatorImage(usize),
     CreatorFont(usize),
+    Screenshot,
 }
 
 /// How a file dialog asks: for a file, a folder, or where to save one.
@@ -82,7 +83,7 @@ pub enum Msg {
     SkinThumb(u64, PathBuf, (u32, u32), [usize; 2], Vec<u8>),
     SkinScanDone(engine::scan::ScanReport),
     SkinReloadFiles { msg: String, modified: Vec<PathBuf>, resolved_downscale: Option<PathBuf> },
-    /// The hit sound of the picked skin, found and decoded in the background: (the skin and the sound skin it is for, where it is, the sound).
+    /// The hitsound of the picked skin, found and decoded in the background: (the skin and the sound skin it is for, where it is, the sound).
     LogoSound((String, String), Option<PathBuf>, Option<preview_window::sfx::Clip>),
     /// The skins found at the start (in the background: lazer's are read from its database).
     Skins(Vec<(String, String)>),
@@ -144,7 +145,7 @@ pub struct AnimPreview {
     pub gen: u64,
 }
 
-/// The logo in the toolbar: its picture, when it was last pressed (it bounces), the sound player, and the hit sound of the picked skin
+/// The logo in the toolbar: its picture, when it was last pressed (it bounces), the sound player, and the hitsound of the picked skin
 /// (found once per skin and kept).
 pub struct Logo {
     pub tex: Option<egui::TextureHandle>,
@@ -153,7 +154,7 @@ pub struct Logo {
     pub pressed: Option<Instant>,
     pub sfx: preview_window::sfx::Sfx,
     sound: Option<((String, String), Option<PathBuf>)>,
-    /// The skins whose hit sound is being found in the background.
+    /// The skins whose hitsound is being found in the background.
     warm: Option<(String, String)>,
 }
 
@@ -175,6 +176,17 @@ pub enum Mode {
     Skin,
 }
 
+/// Pending confirmation modal for unsaved work or destructive actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingConfirm {
+    Quit,
+    NewSettings,
+    OpenSettings,
+    CloseSkin,
+    OpenSkin(PathBuf),
+    RestoreAllBackups,
+    DeletePreset(usize, String),
+}
 pub struct Studio {
     pub mode: Mode,
     pub skin_ed: crate::skin_editor::SkinEditor,
@@ -201,7 +213,7 @@ pub struct Studio {
     pub open_settings: bool,
     pub toast: Toast,
     pub regen_pending: bool,
-    regen_busy: bool,
+    pub regen_busy: bool,
     last_regen: Instant,
     pub map_cs_ar: Option<(f32, f32)>,
     pub history: Vec<HistoryEntry>,
@@ -219,15 +231,23 @@ pub struct Studio {
     pub load: SessionLoad,
     /// The welcome card, opened again from the Guide button.
     pub show_guide: bool,
+    /// The hotkey guide modal (opened from the Hotkeys button, Settings menu, or F1 / ?).
+    pub show_hotkeys: bool,
     /// The tour being shown and its step (`tour.rs`).
     pub tour: Option<(crate::tour::Which, usize)>,
     /// The gameplay preview plays a copy of the skin with an element of the creator in it (`skin_editor::preview_element`): the
-    /// copy, and the element's name.
     pub element_preview: Option<(PathBuf, String)>,
     /// The map browser.
     pub maps: crate::maps::Picker,
     /// The export window.
     pub export: crate::export::ExportWin,
+    /// Pending confirmation dialog (unsaved changes on quit/close/new/open, or destructive backup/preset actions).
+    pub confirm: Option<PendingConfirm>,
+    /// Follow-up action to run once an async Followpoints Save picker completes (e.g. Save & Quit / Save & New / Save & Open).
+    pub after_save: Option<PendingConfirm>,
+    /// Set once the user confirms exiting with unsaved work (or saves and exits).
+    pub quit_confirmed: bool,
+    pub pending_screenshot: Option<PathBuf>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub ctx: egui::Context,
@@ -295,10 +315,15 @@ impl Studio {
             ui_pending: None,
             load: SessionLoad { pending: Some(Reload::NewMap), ..Default::default() },
             show_guide: false,
+            show_hotkeys: false,
             tour: None,
             element_preview: None,
             maps: Default::default(),
             export: Default::default(),
+            confirm: None,
+            after_save: None,
+            quit_confirmed: false,
+            pending_screenshot: None,
             tx,
             rx,
             ctx,
@@ -420,8 +445,8 @@ impl Studio {
         }
     }
 
-    /// The hit sound of the skin that is picked: the skin's own `normal-hitnormal` when it has one, else the one of the skin the hit
-    /// sounds fall back to (the same order the preview uses). `None` when neither has it.
+    /// The hitsound of the skin that is picked: the skin's own `normal-hitnormal` when it has one, else the one of the skin the hitsounds
+    /// fall back to (the same order the preview uses). `None` when neither has it.
     pub fn skin_hitsound(&mut self) -> Option<PathBuf> {
         let key = (self.cfg.skin.clone(), self.cfg.sound_skin.clone());
         if let Some((k, found)) = &self.logo.sound {
@@ -434,7 +459,7 @@ impl Studio {
         found
     }
 
-    /// Finds and decodes the hit sound of the picked skin in the background, and opens the audio device, so that the first click on the logo
+    /// Finds and decodes the hitsound of the picked skin in the background, and opens the audio device, so that the first click on the logo
     /// does not have to (it is cheap to call every frame).
     pub fn warm_logo_sound(&mut self) {
         let same = |k: &(String, String)| k.0 == self.cfg.skin && k.1 == self.cfg.sound_skin;
@@ -461,12 +486,19 @@ impl Studio {
         }
     }
 
+    /// Flush config synchronously on exit so the last edit always reaches disk.
+    pub fn save_config_sync(&mut self) {
+        self.cfg.save_sync();
+        self.cfg_saved = self.cfg.clone();
+    }
+
     pub fn request_reload(&mut self, r: Reload) {
         self.load.pending = self.load.pending.max(Some(r));
     }
 
     /// The skin open in the skin editor changed on disk: when the preview plays it, it is loaded again (on the same map).
     pub fn editor_skin_changed(&mut self) {
+        preview_window::session::invalidate_skin_cache();
         if self.skin_ed.dir.is_some() && self.skin_ed.dir == self.current_skin_folder() {
             self.request_reload(Reload::SameMap);
         }
@@ -494,7 +526,7 @@ impl Studio {
         if self.cfg.muted { 0.0 } else { self.cfg.volume }
     }
 
-    /// How loud the music and the hit sounds are against the volume, as the session takes it.
+    /// How loud the music and the hitsounds are against the volume, as the session takes it.
     pub fn mix(&self) -> preview_window::session::Mix {
         preview_window::session::Mix { music: self.cfg.music_volume, hits: self.cfg.hit_volume, map_volumes: self.cfg.map_hit_volumes }
     }
@@ -504,6 +536,7 @@ impl Studio {
             map,
             skin: match &self.element_preview {
                 Some((dir, _)) => dir.clone(),
+                None if self.mode == Mode::Skin && self.skin_ed.live_preview && self.skin_ed.dir.is_some() => self.skin_ed.dir.clone().unwrap(),
                 None => PathBuf::from(if self.cfg.skin.is_empty() { "argon" } else { &self.cfg.skin }),
             },
             sound_skin: (!self.cfg.sound_skin.is_empty()).then(|| PathBuf::from(&self.cfg.sound_skin)),
@@ -529,6 +562,17 @@ impl Studio {
             // (looked up on the worker once the map is known)
             stars: None,
             map_offset_ms: 0.0,
+            bg: None,
+            bg_dim: self.cfg.bg_dim,
+            bg_blur: self.cfg.bg_blur,
+            show_hud: self.cfg.show_hud,
+            imperfect_play: self.cfg.imperfect_play,
+            overlay: if self.mode == Mode::Skin && self.skin_ed.live_preview {
+                let sig = self.skin_ed.live_overlay_sig();
+                self.skin_ed.build_live_overlay(sig)
+            } else {
+                None
+            },
         }
     }
 
@@ -557,7 +601,11 @@ impl Studio {
                     cfg.stars = stars;
                     cfg.map_offset_ms = offset;
                     cfg.map = map;
-                    session::prepare(cfg, ss)
+                    let mut prep = session::prepare(cfg, ss)?;
+                    if let Some(bg) = prep.background_path().and_then(|p| decode_background(&p)) {
+                        prep.set_background(bg);
+                    }
+                    Ok(prep)
                 })
                 .map(|p| Box::new(Session::finish(p, gpu.0, gpu.1, gpu.2, gpu.3)));
             let _ = tx.send(Msg::Loaded(r));
@@ -703,7 +751,7 @@ impl Studio {
     }
 }
 
-/// The hit sound of a skin: its own `normal-hitnormal` when it has one, else the one of the skin the hit sounds fall back to.
+/// The hitsound of a skin: its own `normal-hitnormal` when it has one, else the one of the skin the hitsounds fall back to.
 fn find_hitsound(skin: &str, sound_skin: &str) -> Option<PathBuf> {
     let skin_path = PathBuf::from(if skin.is_empty() { "argon" } else { skin });
     let mut skins: Vec<game::skin::Skin> = vec![];
@@ -718,4 +766,24 @@ fn find_hitsound(skin: &str, sound_skin: &str) -> Option<PathBuf> {
         }
     }
     skins.iter().find_map(|s| s.find_sound("normal-hitnormal"))
+}
+
+/// Decode a map background image (JPEG/PNG/WebP) into RGBA8, capped at 1920x1080, with a 1-entry cache so skin reloads skip re-decoding.
+fn decode_background(path: &std::path::Path) -> Option<Arc<(Vec<u8>, u32, u32)>> {
+    static CACHE: std::sync::Mutex<Option<(PathBuf, Arc<(Vec<u8>, u32, u32)>)>> = std::sync::Mutex::new(None);
+    if let Some((p, img)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if p == path {
+            return Some(img.clone());
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mut img = image::load_from_memory(&bytes).ok()?;
+    if img.width() > 1920 || img.height() > 1080 {
+        img = img.resize(1920, 1080, image::imageops::FilterType::Triangle);
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let out = Arc::new((rgba.into_raw(), w, h));
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), out.clone()));
+    Some(out)
 }

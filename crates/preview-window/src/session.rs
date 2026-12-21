@@ -1,4 +1,4 @@
-//! A playing map: the scene, its skin sheet, the music and hit sounds, and the clock. It owns no window: the studio draws it.
+//! A playing map: the scene, its skin sheet, the music and hitsounds, and the clock. It owns no window: the studio draws it.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,60 @@ pub struct Sample {
     buf: rodio::buffer::SamplesBuffer,
 }
 
+/// Positional stereo panner for hitsounds (osu!lazer `PositionalHitsoundsLevel` = 0.2). Converts mono or stereo sources to stereo.
+struct PanSource<S> {
+    inner: S,
+    src_ch: u16,
+    gains: [f32; 2],
+    phase: u8,
+    held: f32,
+}
+
+impl<S: rodio::Source<Item = f32>> PanSource<S> {
+    fn new(inner: S, x: f32, gain: f32) -> Self {
+        let src_ch = inner.channels().get();
+        let pan = ((x / 512.0) * 2.0 - 1.0).clamp(-1.0, 1.0) * 0.2;
+        let gains = [gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0)];
+        PanSource { inner, src_ch, gains, phase: 0, held: 0.0 }
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> Iterator for PanSource<S> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.src_ch <= 1 {
+            if self.phase == 0 {
+                let s = self.inner.next()?;
+                self.held = s;
+                self.phase = 1;
+                Some(s * self.gains[0])
+            } else {
+                self.phase = 0;
+                Some(self.held * self.gains[1])
+            }
+        } else {
+            let ch = self.phase as usize;
+            let s = self.inner.next()?;
+            self.phase = if self.phase + 1 >= self.src_ch as u8 { 0 } else { self.phase + 1 };
+            Some(s * self.gains[ch.min(1)])
+        }
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> rodio::Source for PanSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        if self.src_ch <= 1 { std::num::NonZero::new(2).unwrap() } else { self.inner.channels() }
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
 /// Counts the samples the output has pulled from the music, which is its position in the song whatever the speed (the
 /// player's own `get_pos` is output time and cannot be trusted across speed changes and seeks).
 struct CountSrc<S> {
@@ -60,8 +114,8 @@ const FADE_OUT: f32 = 0.3;
 /// offset means.
 pub const LAZER_PLATFORM_OFFSET: f32 = if cfg!(windows) { 15.0 - 25.0 } else { 0.0 };
 
-/// How loud the music and the hit sounds are, each against the volume (0 to 1), and whether the map's own hit sound volumes (from
-/// its timing points and objects) are followed or every hit sound plays at full volume.
+/// How loud the music and the hitsounds are, each against the volume (0 to 1), and whether the map's own hitsound volumes (from
+/// its timing points and objects) are followed or every hitsound plays at full volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mix {
     pub music: f32,
@@ -76,7 +130,7 @@ impl Default for Mix {
 }
 
 impl Mix {
-    /// The level of a hit sound the map asks for at `v` (0 to 1).
+    /// The level of a hitsound the map asks for at `v` (0 to 1).
     fn of(&self, v: f32) -> f32 {
         if self.map_volumes { v.clamp(0.05, 1.0) } else { 1.0 }
     }
@@ -90,18 +144,18 @@ struct Audio {
     /// Eases it out when another map is on its way (see `Session::fade_out`).
     fade_out: Option<std::time::Instant>,
     gain: f32,
-    /// After a seek the music position is not trusted for a moment.
+    /// Seek generation requested vs completed by the seeker thread; audio position is ignored while a seek is in flight
+    /// plus a brief settle window once it completes.
+    seek_req: u64,
+    seek_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ignore_until: std::time::Instant,
     count: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Where the music comes from, to start it again when it has played to its end.
-    path: std::path::PathBuf,
     /// Samples per second of the music (rate x channels).
     per_sec: f64,
     sink: rodio::MixerDeviceSink,
     player: std::sync::Arc<rodio::Player>,
-    /// Seeks of the music go to a thread of their own (the seeker, in `open_audio`): a seek waits for the audio thread to take it, about one audio
-    /// period (10 ms here), which held up the frame on every move of the seek bar.
-    seek_tx: std::sync::mpsc::Sender<Duration>,
+    /// Seeks (and song-end reopens) run on a dedicated thread so neither `try_seek` nor file open/probe ever stalls a frame.
+    seek_tx: std::sync::mpsc::Sender<(u64, Duration)>,
     samples: std::collections::HashMap<String, Sample>,
     volume: f32,
     mix: Mix,
@@ -114,10 +168,24 @@ struct Audio {
 
 fn decode(path: &std::path::Path) -> Option<Sample> {
     use rodio::Source;
+    type Stamp = (PathBuf, Option<std::time::SystemTime>, u64);
+    static CACHE: std::sync::Mutex<Vec<(Stamp, rodio::buffer::SamplesBuffer)>> = std::sync::Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (path.to_path_buf(), meta.modified().ok(), meta.len());
+    if let Some((_, buf)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == stamp) {
+        return Some(Sample { buf: buf.clone() });
+    }
     let file = std::fs::File::open(path).ok()?;
     let dec = rodio::Decoder::try_from(file).ok()?;
     let (channels, rate) = (dec.channels(), dec.sample_rate());
-    Some(Sample { buf: rodio::buffer::SamplesBuffer::new(channels, rate, dec.collect::<Vec<f32>>()) })
+    let buf = rodio::buffer::SamplesBuffer::new(channels, rate, dec.collect::<Vec<f32>>());
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.retain(|((p, ..), _)| p != path);
+    if c.len() >= 128 {
+        c.remove(0);
+    }
+    c.push((stamp, buf.clone()));
+    Some(Sample { buf })
 }
 
 impl Drop for Audio {
@@ -137,9 +205,8 @@ impl Audio {
         names.iter().find_map(|n| self.samples.get(n))
     }
 
-    /// Play every hit sound due between the previous and the current map time.
+    /// Play every hitsound due between the previous and the current map time.
     fn fire(&mut self, from: f32, to: f32) {
-        use rodio::Source;
         while self.next_event < self.events.len() && self.events[self.next_event].time <= to {
             let e = self.events[self.next_event].clone();
             self.next_event += 1;
@@ -148,8 +215,8 @@ impl Audio {
             }
             for layer in game::hitsound::sample_names(&e) {
                 if let Some(s) = self.sample(&layer) {
-                    let src = s.buf.clone();
-                    self.sink.mixer().add(src.amplify(0.8 * self.volume * self.mix.hits * self.gain * self.mix.of(e.volume)));
+                    let gain = 0.8 * self.volume * self.mix.hits * self.gain * self.mix.of(e.volume);
+                    self.sink.mixer().add(PanSource::new(s.buf.clone(), e.x, gain));
                 }
             }
         }
@@ -222,20 +289,14 @@ impl Audio {
         }
     }
 
-    /// Put the music at `ms` right away; its reported position is ignored until the player has really moved.
+    /// Put the music at `ms` right away; audio sync waits until the seeker thread completes this generation.
     fn seek_music(&mut self, ms: f32) {
         let ms = ms.max(0.0);
-        // a song that has played to its end has nothing left in the player to seek in: queue it again
-        if self.player.empty() {
-            if let Some(dec) = music(&self.path) {
-                self.player.append(CountSrc { inner: dec, n: self.count.clone() });
-            }
-        }
+        self.seek_req = self.seek_req.wrapping_add(1);
         self.count.store((ms as f64 / 1000.0 * self.per_sec) as u64, std::sync::atomic::Ordering::Relaxed);
-        self.ignore_until = std::time::Instant::now() + Duration::from_millis(250);
-        let _ = self.seek_tx.send(Duration::from_secs_f32(ms / 1000.0 / self.speed.max(0.05)));
+        self.ignore_until = std::time::Instant::now() + Duration::from_millis(80);
+        let _ = self.seek_tx.send((self.seek_req, Duration::from_secs_f32(ms / 1000.0 / self.speed.max(0.05))));
     }
-
     fn seek_events(&mut self, t: f32) {
         self.next_event = self.events.partition_point(|e| e.time <= t);
         self.stop_loops();
@@ -266,8 +327,14 @@ pub fn load_samples(map: Option<&Beatmap>, skins: &[&Skin], events: &[game::hits
 }
 
 /// The song, ready to play. An Ogg Vorbis song is read by `ogg::Ogg`, whose seeks land on the sample (rodio's are late in these).
+/// Checks both the file extension and the `OggS` header, because osu!lazer stores audio under extensionless SHA-256 hashes.
 fn music(path: &std::path::Path) -> Option<Box<dyn rodio::Source + Send>> {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg")) {
+    let is_ogg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg")) || {
+        use std::io::Read;
+        let mut hdr = [0u8; 4];
+        std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut hdr)).is_ok() && &hdr == b"OggS"
+    };
+    if is_ogg {
         if let Some(o) = crate::ogg::Ogg::open(path) {
             return Some(Box::new(o));
         }
@@ -301,18 +368,26 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
         }
     }
     let player = std::sync::Arc::new(player);
-    let (seek_tx, seek_rx) = std::sync::mpsc::channel::<Duration>();
-    let p = player.clone();
-    // the seeker: the newest seek asked for (those that came in while one was being done are skipped); it ends with the music
+    let seek_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (seek_tx, seek_rx) = std::sync::mpsc::channel::<(u64, Duration)>();
+    let (p, sd, spath, scount) = (player.clone(), seek_done.clone(), path.clone(), count.clone());
+    // the seeker: executes the newest seek (and reopens the decoder ONLY if `p.empty()` here, avoiding any double-append race)
     std::thread::spawn(move || {
-        while let Ok(mut to) = seek_rx.recv() {
+        while let Ok(mut req) = seek_rx.recv() {
             while let Ok(newer) = seek_rx.try_recv() {
-                to = newer;
+                req = newer;
+            }
+            let (gen, to) = req;
+            if p.empty() {
+                if let Some(dec) = music(&spath) {
+                    p.append(CountSrc { inner: dec, n: scount.clone() });
+                }
             }
             let _ = p.try_seek(to);
+            sd.store(gen, std::sync::atomic::Ordering::Release);
         }
     });
-    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, seek_tx, samples, volume, mix, events, next_event: 0, loops, active: None };
+    let mut a = Audio { speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, seek_req: 0, seek_done, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, seek_tx, samples, volume, mix, events, next_event: 0, loops, active: None };
     a.set_volume(volume);
     a.seek_events(start_ms);
     // held until the session is shown (`Session::start`)
@@ -320,8 +395,41 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
     Some(a)
 }
 
+type SheetKey = (String, PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, i32, i32, u64);
+static SHEET_CACHE: std::sync::Mutex<Vec<(SheetKey, Sheet)>> = std::sync::Mutex::new(Vec::new());
+static SKIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Call after the skin editor modifies files on disk so the cached rasterized sheet is rebuilt on the next reload.
+pub fn invalidate_skin_cache() {
+    SKIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SHEET_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Cached rasterized skin sheets (without follow points), keyed by skin/CS/scale so F2 map switches skip re-decoding ~100 PNGs.
 fn base_sheet(skin: &Skin, map: &Beatmap, ss: f32) -> Sheet {
-    skin::base_sheet(skin, map.cs, ss)
+    if skin.overlay.is_some() {
+        return skin::base_sheet(skin, map.cs, ss);
+    }
+    let time = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let key: SheetKey = (
+        skin.name.clone(),
+        skin.root.clone(),
+        time(&skin.root),
+        time(&skin.root.join("skin.ini")),
+        (map.cs * 100.0).round() as i32,
+        (ss * 1000.0).round() as i32,
+        SKIN_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    if let Some((_, sheet)) = SHEET_CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return sheet.clone();
+    }
+    let sheet = skin::base_sheet(skin, map.cs, ss);
+    let mut c = SHEET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() >= 4 {
+        c.remove(0);
+    }
+    c.push((key, sheet.clone()));
+    sheet
 }
 
 /// The skin sheet with the follow-point animation appended below it.
@@ -364,7 +472,7 @@ pub struct SessionConfig {
     pub follow: Option<Arc<Atlas>>,
     pub audio: bool,
     pub volume: f32,
-    /// Moves the music against the map, in ms (positive = the music comes later). Hit sounds are not affected.
+    /// Moves the music against the map, in ms (positive = the music comes later). Hitsounds are not affected.
     pub offset_ms: f32,
     pub cursor_scale: f32,
     pub show_cursor: bool,
@@ -390,10 +498,17 @@ pub struct SessionConfig {
     /// What osu!lazer adds to its clock for this map (minus the set's online offset, plus the player's own offset of it in lazer), when
     /// the library knows the map; see `Session::offset_at`.
     pub map_offset_ms: f32,
-    /// How loud the music and the hit sounds are against the volume, and whether the map's hit sound volumes are followed.
+    /// How loud the music and the hitsounds are against the volume, and whether the map's own hitsound volumes are followed.
     pub mix: Mix,
+    /// Optional map background image (straight RGBA8, width, height) and dim level (0 = full brightness, 1 = pure black; lazer default 0.70).
+    pub bg: Option<Arc<(Vec<u8>, u32, u32)>>,
+    pub bg_dim: f32,
+    pub bg_blur: f32,
+    pub show_hud: bool,
+    pub imperfect_play: bool,
+    /// Optional live in-memory skin overlay (unsaved edits, skin.ini, creator, mix preview).
+    pub overlay: Option<Arc<game::skin::SkinOverlay>>,
 }
-
 /// Everything about a session that needs no GPU or audio device, so it can be built on a worker thread.
 pub struct Prepared {
     raw_map: Beatmap,
@@ -409,13 +524,24 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Where the loaded map's background image lives on disk, when the .osu names one.
+    pub fn background_path(&self) -> Option<PathBuf> {
+        self.raw_map.background_path()
+    }
+    /// Attach a decoded background image (straight RGBA8, width, height) before `Session::finish`.
+    pub fn set_background(&mut self, bg: Arc<(Vec<u8>, u32, u32)>) {
+        self.cfg.bg = Some(bg);
+    }
+}
+
+impl Prepared {
     /// The .osu file this session was loaded from.
     pub fn map_path(&self) -> &std::path::Path {
         &self.cfg.map
     }
 }
 
-/// Load the map and skin, rasterize the sheet at the given pixels-per-view-unit and decode the hit sounds.
+/// Load the map and skin, rasterize the sheet at the given pixels-per-view-unit and decode the hitsounds.
 pub fn prepare(cfg: SessionConfig, ss: f32) -> Result<Prepared, String> {
     let t = std::time::Instant::now();
     let mut raw_map = Beatmap::parse_file(&cfg.map)?;
@@ -428,7 +554,11 @@ pub fn prepare(cfg: SessionConfig, ss: f32) -> Result<Prepared, String> {
     let mut mod_map = raw_map.clone();
     mod_map.override_difficulty(cfg.override_cs, cfg.override_ar, cfg.hard_rock);
     let map = Arc::new(mod_map);
-    let skin = open_skin(&cfg.skin)?;
+    let base_sk = open_skin(&cfg.skin)?;
+    let skin = match &cfg.overlay {
+        Some(ov) => Arc::new(base_sk.with_overlay(Some(ov.clone()))),
+        None => base_sk,
+    };
     let base = base_sheet(&skin, &map, ss);
     let events = game::hitsound::events(&map);
     let loops = game::hitsound::loops(&map);
@@ -474,11 +604,12 @@ pub struct Rescaled {
     sheet: Arc<Sheet>,
     follow: Option<FollowFrames>,
     tex: preview::game_renderer::SheetTexture,
+    /// Updated skin when rebuilt with a live overlay (`Session::overlay_job`).
+    skin: Option<Arc<Skin>>,
     /// The follow points it was made with.
     with: Option<Arc<Atlas>>,
     pub ss: f32,
 }
-
 pub struct Session {
     raw_map: Beatmap,
     /// The .osu file it plays.
@@ -500,13 +631,25 @@ pub struct Session {
     pub ended: bool,
     pub playing: bool,
     offset_ms: f32,
+    /// Low-pass filtered drift between the audio buffer position and `clock_ms`: averages out the 10 ms WASAPI buffer staircase so
+    /// high-refresh displays (e.g. 480 Hz) advance with steady per-frame steps instead of a 100 Hz velocity ripple.
+    audio_err: f32,
+    /// Most recent large (>500 ms) audio clock snap, drained by the frame logger for diagnostics.
+    last_snap: Option<f32>,
     /// The automatic offset, when it is on: empty while the music is being read, then what was found (`None`: the music could not
     /// be read).
     auto: Option<Arc<std::sync::OnceLock<Option<crate::sync::Offsets>>>>,
+    /// Cached formatted text for `auto_offset_text()` once `auto` resolves (zero per-frame allocations at 1000 Hz).
+    auto_text: std::sync::OnceLock<String>,
+    /// Cached osu.ppy.sh link and spinner presence (avoid scanning thousands of objects or formatting strings per frame).
+    cached_link: Option<String>,
+    cached_has_spinner: bool,
     speed: f32,
     stars: Option<f32>,
     /// osu!lazer's offset for the map (`SessionConfig::map_offset_ms`), shown in the Gameplay tab.
     pub map_offset_ms: f32,
+    /// Decoded map background (retained so 1920x1080 offscreen screenshots render the exact background).
+    bg: Option<Arc<(Vec<u8>, u32, u32)>>,
     pub info: String,
     pub sprites: usize,
     pub sliders: usize,
@@ -525,7 +668,14 @@ impl Session {
         scene.snake_in = cfg.snake_in;
         scene.snake_out = cfg.snake_out;
         scene.hidden = cfg.hidden;
-        let renderer = GameRenderer::new(device, queue, format, size, &sheet.rgba, (sheet.w, sheet.h), &scene.geoms, ss);
+        scene.show_hud = cfg.show_hud;
+        scene.set_imperfect(cfg.imperfect_play);
+        let mut renderer = GameRenderer::new(device, queue, format, size, &sheet.rgba, (sheet.w, sheet.h), &scene.geoms, ss);
+        renderer.bg_dim = cfg.bg_dim.clamp(0.0, 1.0);
+        renderer.bg_blur = cfg.bg_blur.clamp(0.0, 1.0);
+        if let Some(bg) = &cfg.bg {
+            renderer.set_background(Some(bg.clone()));
+        }
         let first = map.objects.first().map(|o| o.time).unwrap_or(0.0);
         let last = map.objects.last().map(|o| o.end_time).unwrap_or(first + 1000.0);
         let start_ms = (first - 2500.0).max(0.0);
@@ -551,7 +701,13 @@ impl Session {
             });
             cell
         });
-        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, auto, speed: cfg.speed.clamp(0.05, 4.0), stars: cfg.stars, map_offset_ms: cfg.map_offset_ms, info, sprites: 0, sliders: 0 }
+        let cached_link = if raw_map.online_id > 0 {
+            Some(format!("https://osu.ppy.sh/b/{}", raw_map.online_id))
+        } else {
+            (raw_map.online_set_id > 0).then(|| format!("https://osu.ppy.sh/beatmapsets/{}", raw_map.online_set_id))
+        };
+        let cached_has_spinner = map.objects.iter().any(|o| matches!(o.kind, game::beatmap::Kind::Spinner));
+        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, audio_err: 0.0, last_snap: None, auto, auto_text: std::sync::OnceLock::new(), cached_link, cached_has_spinner, speed: cfg.speed.clamp(0.05, 4.0), stars: cfg.stars, map_offset_ms: cfg.map_offset_ms, bg: cfg.bg, info, sprites: 0, sliders: 0 }
     }
 
     /// The session is on screen: its music starts (easing in) if it is playing.
@@ -641,23 +797,39 @@ impl Session {
             let base = base_sheet(&skin, &map, ss);
             let (sheet, follow) = with_follow(&base, &skin, with.as_deref());
             let tex = preview::game_renderer::sheet_texture(&device, &queue, &sheet.rgba, (sheet.w, sheet.h));
-            Rescaled { base, sheet: Arc::new(sheet), follow, tex, with, ss }
+            Rescaled { base, sheet: Arc::new(sheet), follow, tex, skin: None, with, ss }
+        }
+    }
+    /// The loaded skin folder (for checking whether live skin-editor overlay targets the same folder).
+    pub fn skin_root(&self) -> &std::path::Path {
+        &self.skin.root
+    }
+
+    /// Rebuild the skin sheet on a worker thread with an in-memory `SkinOverlay` (zero disk writes, zero audio reset).
+    pub fn overlay_job(&self, overlay: Option<Arc<game::skin::SkinOverlay>>) -> impl FnOnce() -> Rescaled + Send + 'static {
+        let skin = Arc::new(self.skin.with_overlay(overlay));
+        let (map, with, ss) = (self.map.clone(), self.follow.clone(), self.built_ss);
+        let (device, queue) = (self.renderer.device().clone(), self.renderer.queue().clone());
+        move || {
+            let base = base_sheet(&skin, &map, ss);
+            let (sheet, follow) = with_follow(&base, &skin, with.as_deref());
+            let tex = preview::game_renderer::sheet_texture(&device, &queue, &sheet.rgba, (sheet.w, sheet.h));
+            Rescaled { base, sheet: Arc::new(sheet), follow, tex, skin: Some(skin), with, ss }
         }
     }
 
-    /// The map's page on osu.ppy.sh, when it was uploaded.
+    /// The map's page on osu.ppy.sh, when it was uploaded (cached at session creation).
     pub fn map_link(&self) -> Option<String> {
-        if self.raw_map.online_id > 0 {
-            Some(format!("https://osu.ppy.sh/b/{}", self.raw_map.online_id))
-        } else {
-            (self.raw_map.online_set_id > 0).then(|| format!("https://osu.ppy.sh/beatmapsets/{}", self.raw_map.online_set_id))
-        }
+        self.cached_link.clone()
     }
-
     pub fn apply_base(&mut self, r: Rescaled) {
         let old_base = std::mem::replace(&mut self.base, r.base);
         let old_sheet = self.scene.sheet.clone();
         self.built_ss = r.ss;
+        if let Some(sk) = r.skin {
+            self.skin = sk.clone();
+            self.scene.refresh_skin(sk, r.sheet.clone());
+        }
         let same = match (&self.follow, &r.with) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
@@ -674,7 +846,6 @@ impl Session {
         // the old sheets are let go on another thread: freeing their tens of MB took about 3 ms
         std::thread::spawn(move || drop((old_base, old_sheet)));
     }
-
     pub fn resize(&mut self, size: (u32, u32)) {
         self.renderer.resize(size);
     }
@@ -682,15 +853,16 @@ impl Session {
     /// Where the 640x480 view goes in the target, in pixels. Everything scales with it.
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32) {
         self.renderer.set_viewport(x, y, w, h);
+        self.scene.view_bounds = self.renderer.view_bounds();
     }
 
     /// Pixels per view unit right now.
     pub fn scale(&self) -> f32 {
         self.renderer.scale
     }
-    /// The offset of the music at map time `t`. With the automatic offset on, it lines the song up with the map by itself (the hit
-    /// sounds on its beats, `sync::Offsets::at`), and the music offset only nudges that: lazer's offsets are for
-    /// playing (input and display latency), and here the hit sounds and the song come out of the same speakers. With it off, as
+    /// The offset of the music at map time `t`. With the automatic offset on, it lines the song up with the map by itself (the hitsounds
+    /// on its beats, `sync::Offsets::at`), and the music offset only nudges that: lazer's offsets are for
+    /// playing (input and display latency), and here the hitsounds and the song come out of the same speakers. With it off, as
     /// osu!lazer puts its clock together (`FramedBeatmapClock`): its fixed offset for the platform (`LAZER_PLATFORM_OFFSET`), the
     /// map's (minus the online offset, plus the player's own of it in lazer), and the music offset as lazer's Audio offset.
     fn offset_at(&self, t: f32) -> f32 {
@@ -701,17 +873,21 @@ impl Session {
         }
     }
 
-    /// What the automatic offset found, for the interface (`None` when it is off).
+    /// What the automatic offset found, for the interface (`None` when it is off). Cached once resolved.
     pub fn auto_offset_text(&self) -> Option<String> {
         let a = self.auto.as_ref()?;
-        Some(match a.get() {
-            None => "Listening to the song...".into(),
-            Some(None) => crate::sync::untold(),
-            Some(Some(o)) => o.describe(),
-        })
+        if let Some(s) = self.auto_text.get() {
+            return Some(s.clone());
+        }
+        match a.get() {
+            None => Some("Listening to the song...".into()),
+            Some(None) => Some(self.auto_text.get_or_init(crate::sync::untold).clone()),
+            Some(Some(o)) => Some(self.auto_text.get_or_init(|| o.describe()).clone()),
+        }
     }
 
     fn seek_audio(&mut self) {
+        self.audio_err = 0.0;
         let off = self.offset_at(self.clock_ms);
         if let Some(a) = &mut self.audio {
             a.seek_music(self.clock_ms - off);
@@ -740,6 +916,132 @@ impl Session {
         self.seek_to(self.clock_ms + ms);
     }
 
+    /// Current playback speed multiplier.
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// Pause (if playing) and step by `ms` (for high-precision inspection with `,` and `.`).
+    pub fn step_by(&mut self, ms: f32) {
+        if self.playing {
+            self.set_playing(false);
+        }
+        self.clock_ms = (self.clock_ms + ms).clamp(self.start_ms, self.end_ms);
+        self.ended = false;
+        self.seek_audio();
+    }
+
+    /// Smoothly advance or rewind `clock_ms` at full refresh rate without seeking the audio device every frame.
+    /// Call `sync_audio()` once the hold ends.
+    pub fn step_silent(&mut self, ms: f32) {
+        if self.playing {
+            self.set_playing(false);
+        }
+        self.clock_ms = (self.clock_ms + ms).clamp(self.start_ms, self.end_ms);
+        self.ended = false;
+    }
+
+    /// Re-sync audio playback position to `self.clock_ms` after silent scrubbing.
+    pub fn sync_audio(&mut self) {
+        self.seek_audio();
+    }
+    /// Whether this map has at least one spinner (cached at session creation).
+    pub fn has_spinner(&self) -> bool {
+        self.cached_has_spinner
+    }
+    /// Jump just before the next spinner (wrapping to the first spinner if past the last).
+    pub fn next_spinner(&mut self) -> bool {
+        let mut spinners = self.map.objects.iter().filter(|o| matches!(o.kind, game::beatmap::Kind::Spinner));
+        let first = spinners.clone().next();
+        let target = spinners.find(|o| o.time > self.clock_ms + 50.0).or(first);
+        let Some(o) = target else { return false };
+        let preempt = engine::lazer::time_preempt(self.map.ar);
+        self.seek_to((o.time - preempt).max(self.start_ms));
+        true
+    }
+
+    pub fn set_bg_dim(&mut self, dim: f32) {
+        self.renderer.bg_dim = dim.clamp(0.0, 1.0);
+    }
+    pub fn set_bg_blur(&mut self, blur: f32) {
+        self.renderer.set_bg_blur(blur);
+    }
+
+    pub fn set_hud(&mut self, show: bool, imperfect: bool) {
+        self.scene.show_hud = show;
+        self.scene.set_imperfect(imperfect);
+    }
+
+    /// Render the exact current frame (`self.clock_ms`) offscreen at 4K (3840x2160) with no UI chrome,
+    /// including map background, blur/dim, HUD, judgements, and cursor. Returns straight RGBA8 bytes.
+    pub fn screenshot_4k(&mut self) -> Result<(Vec<u8>, u32, u32), String> {
+        const W: u32 = 3840;
+        const H: u32 = 2160;
+        const SS: f32 = 2160.0 / 480.0; // 4.5
+        let device = self.renderer.device().clone();
+        let queue = self.renderer.queue().clone();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let base_hi = base_sheet(&self.skin, &self.map, SS);
+        let (sheet_hi, follow_hi) = with_follow(&base_hi, &self.skin, self.follow.as_deref());
+        let sheet_hi = Arc::new(sheet_hi);
+        let mut off = GameRenderer::new(device.clone(), queue.clone(), format, (W, H), &sheet_hi.rgba, (sheet_hi.w, sheet_hi.h), &self.scene.geoms, SS);
+        off.bg_dim = self.renderer.bg_dim;
+        off.bg_blur = self.renderer.bg_blur;
+        if let Some(bg) = &self.bg {
+            off.set_background(Some(bg.clone()));
+        }
+        off.set_viewport(0.0, 0.0, W as f32, H as f32);
+
+        let old_sheet = std::mem::replace(&mut self.scene.sheet, sheet_hi.clone());
+        let old_follow = std::mem::replace(&mut self.scene.follow, follow_hi);
+        let old_bounds = std::mem::replace(&mut self.scene.view_bounds, off.view_bounds());
+        let mut frame = Frame::default();
+        self.scene.build(self.clock_ms, &mut frame);
+        self.scene.sheet = old_sheet;
+        self.scene.follow = old_follow;
+        self.scene.view_bounds = old_bounds;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot-4k"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        off.render(&view, &frame, &self.scene.geoms, [0.0, 0.0, 0.0, 1.0]);
+
+        let bpr = W * 4;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot-readback"),
+            size: (bpr * H) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(H) },
+            },
+            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+        let mut rgba = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?.to_vec();
+        buf.unmap();
+        for c in rgba.chunks_exact_mut(4) {
+            c[3] = 255;
+        }
+        Ok((rgba, W, H))
+    }
     pub fn set_playing(&mut self, p: bool) {
         self.playing = p;
         if let Some(a) = &mut self.audio {
@@ -766,7 +1068,7 @@ impl Session {
         }
     }
 
-    /// Change how loud the music and the hit sounds are against each other, and whether the map's hit sound volumes count.
+    /// Change how loud the music and the hitsounds are against each other, and whether the map's own hitsound volumes count.
     pub fn set_mix(&mut self, mix: Mix) {
         if let Some(a) = &mut self.audio {
             a.mix = mix;
@@ -815,6 +1117,9 @@ impl Session {
         let mut scene = Scene::new(self.map.clone(), self.skin.clone(), self.scene.sheet.clone(), self.scene.follow.take());
         scene.cursor_scale = self.scene.cursor_scale;
         scene.show_cursor = self.scene.show_cursor;
+        scene.show_hud = self.scene.show_hud;
+        scene.view_bounds = self.scene.view_bounds;
+        scene.set_imperfect(self.scene.imperfect);
         scene.hit_lighting = self.scene.hit_lighting;
         scene.snake_in = self.scene.snake_in;
         scene.snake_out = self.scene.snake_out;
@@ -836,7 +1141,7 @@ impl Session {
         self.scene.show_cursor = on;
     }
 
-    /// Advance the clock by `dt` ms, following the music, and play the hit sounds that came due.
+    /// Advance the clock by `dt` ms, following the music, and play the hitsounds that came due.
     pub fn advance(&mut self, dt: f32) {
         if !self.playing || self.ended {
             return;
@@ -845,18 +1150,31 @@ impl Session {
             a.update_gain();
         }
         let prev = self.clock_ms;
-        self.clock_ms += dt.min(50.0) * self.speed;
+        let step = dt.min(50.0);
+        self.clock_ms += step * self.speed;
         // the audio device is the master clock while there is music left to play; once it has ended the clock runs on its own
         if let Some(a) = self.audio.as_ref().filter(|a| !a.player.empty()) {
-            // follow it gently so frames stay smooth (a change of the automatic offset between timing sections eases in the same way)
-            let ap = a.pos_ms() + self.offset_at(self.clock_ms);
-            let err = ap - self.clock_ms;
-            if std::time::Instant::now() < a.ignore_until {
-                // just sought: the clock leads
-            } else if err.abs() > 120.0 {
-                self.clock_ms = ap;
+            let seek_pending = a.seek_done.load(std::sync::atomic::Ordering::Acquire) != a.seek_req;
+            if seek_pending || std::time::Instant::now() < a.ignore_until {
+                self.audio_err = 0.0;
             } else {
-                self.clock_ms += err * 0.02;
+                let ap = a.pos_ms() + self.offset_at(self.clock_ms);
+                let err = ap - self.clock_ms;
+                if err.abs() > 500.0 {
+                    self.clock_ms = ap;
+                    self.audio_err = 0.0;
+                    self.last_snap = Some(err);
+                } else if err.abs() > 120.0 {
+                    // Smoothly slew medium drifts (e.g. MP3 seek inaccuracy or brief device hiccup) instead of jarring visual snaps.
+                    self.clock_ms += err * (step / 120.0).min(0.25);
+                    self.audio_err = 0.0;
+                } else {
+                    // Filter the 10 ms audio buffer staircase with a 300 ms time constant, then pull gently (framerate-independent) so
+                    // offset changes ease in smoothly while steady-state frame steps stay flat to < 0.002 ms at 480 Hz.
+                    let alpha = (step / 300.0).min(1.0);
+                    self.audio_err += (err - self.audio_err) * alpha;
+                    self.clock_ms += self.audio_err * (step / 250.0).min(0.2);
+                }
             }
         }
         if self.clock_ms >= self.end_ms {
@@ -864,7 +1182,7 @@ impl Session {
             self.ended = true;
         } else if let Some(a) = &mut self.audio {
             a.update_loops(self.clock_ms, true);
-            // a hit sound belongs to the moment it is hit, so a jump must not replay old ones
+            // a hitsound belongs to the moment it is hit, so a jump must not replay old ones
             if self.clock_ms - prev < 100.0 {
                 a.fire(prev, self.clock_ms);
             } else {
@@ -873,11 +1191,29 @@ impl Session {
         }
     }
 
+    /// Drain any >500 ms audio clock snap that occurred during `advance()` (for stutter diagnostics).
+    pub fn take_last_snap(&mut self) -> Option<f32> {
+        self.last_snap.take()
+    }
+
     pub fn render(&mut self, view: &wgpu::TextureView) {
         self.scene.build(self.clock_ms, &mut self.frame);
         self.sprites = self.frame.sprites.len();
         self.sliders = self.frame.sliders.len();
         self.renderer.render(view, &self.frame, &self.scene.geoms, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Bind (or clear) a pre-rendered UI layer texture to composite in the same render pass as gameplay.
+    pub fn set_ui_overlay(&mut self, view: Option<&wgpu::TextureView>, id: u64) {
+        self.renderer.set_ui_overlay(view, id);
+    }
+
+    /// Encode gameplay rendering (plus optional UI overlay) into an existing `CommandEncoder` in one render pass.
+    pub fn render_into(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        self.scene.build(self.clock_ms, &mut self.frame);
+        self.sprites = self.frame.sprites.len();
+        self.sliders = self.frame.sliders.len();
+        self.renderer.render_into(enc, view, &self.frame, &self.scene.geoms, [0.0, 0.0, 0.0, 1.0]);
     }
 }
 

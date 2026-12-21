@@ -244,6 +244,14 @@ pub fn icon_glyph(p: &egui::Painter, c: Pos2, which: usize, col: Color32) {
             p.circle_stroke(v(-3.5, 0.0), 6.0, s);
             p.circle_stroke(v(3.5, 0.0), 6.0, s);
         }
+        // sounds: a speaker with sound waves
+        12 => {
+            p.add(Shape::convex_polygon(vec![v(-8.5, -3.0), v(-4.0, -3.0), v(0.5, -7.0), v(0.5, 7.0), v(-4.0, 3.0), v(-8.5, 3.0)], col, Stroke::NONE));
+            for rad in [4.0f32, 7.5] {
+                let pts: Vec<Pos2> = (-4..=4).map(|k| { let a = k as f32 / 4.0 * 0.85; v(1.5 + rad * a.cos(), rad * a.sin()) }).collect();
+                p.add(Shape::line(pts, Stroke::new(1.5, col)));
+            }
+        }
         // export / output: a tray with an arrow up
         _ => {
             p.add(Shape::line(vec![v(-8.0, 2.0), v(-8.0, 8.0), v(8.0, 8.0), v(8.0, 2.0)], s));
@@ -298,7 +306,12 @@ fn search_edit(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, size: f32
 
 /// Soft triangles drifting upwards behind a coloured button, as lazer draws behind its own.
 fn button_triangles(ui: &Ui, rect: Rect, col: Color32, label: &str) {
-    let t = ui.ctx().input(|i| i.time) as f32;
+    let calm = reduce_motion();
+    if !calm {
+        // Keep drifting button triangles animating at the monitor's native refresh rate (capped at 1000 Hz in app.rs).
+        ui.ctx().request_repaint();
+    }
+    let t = if calm { 0.0 } else { ui.ctx().input(|i| i.time) as f32 };
     let p = ui.painter().with_clip_rect(rect);
     // seeded by the label, not the position, so scrolling the panel does not shift the pattern
     let seed = label.bytes().fold(17i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32));

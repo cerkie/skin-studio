@@ -44,11 +44,10 @@ pub(super) fn curves(ui: &mut Ui, c: &mut Ctx, bg: &egui::Response, tau: f32) {
         vguard += 1;
         let y = to_y(v);
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, Color32::from_white_alpha(if v.abs() < vstep * 0.01 { 30 } else { 10 })));
-        p.text(Pos2::new(plot.left() - 8.0, y), Align2::RIGHT_CENTER, nice(v), font(11.0), LIGHT3);
+        p.text(Pos2::new(plot.left() - 8.0, y), Align2::RIGHT_CENTER, nice(v), font(12.0), LIGHT3);
         v += vstep;
     }
-    p.text(Pos2::new(plot.right() - 8.0, plot.top() + 12.0), Align2::RIGHT_CENTER, label, FontId::new(13.0, crate::theme::semibold()), Color32::from_white_alpha(70));
-
+    p.text(Pos2::new(plot.right() - 8.0, plot.top() + 12.0), Align2::RIGHT_CENTER, label, FontId::new(13.0, crate::theme::semibold()), LIGHT3);
     // Interact with keys BEFORE painting the curve and dots so both follow the pointer with zero 1-frame lag.
     let vpp = ((hi - lo) / plot.height()) as f64;
     let mut key_resps: Vec<(usize, bool)> = Vec::with_capacity(ekeys.len());

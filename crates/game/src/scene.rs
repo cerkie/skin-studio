@@ -57,6 +57,10 @@ pub struct Frame {
     pub sprites: Vec<SpriteDraw>,
     pub sliders: Vec<SliderDraw>,
     pub ops: Vec<Op>,
+    /// Scratch buffers reused across frames so `Scene::build` does zero heap allocations at 480 Hz.
+    visible: Vec<usize>,
+    approaches: Vec<usize>,
+    fp_scratch: Vec<lazer::PointSprite>,
 }
 
 impl Frame {
@@ -259,12 +263,37 @@ pub struct FollowFrames {
     pub additive: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JudgeKind {
+    Hit300,
+    Hit100,
+    Hit50,
+    Miss,
+}
+
+#[derive(Clone, Copy)]
+struct JudgeEvent {
+    time: f32,
+    pos: P,
+    kind: JudgeKind,
+    combo: u32,
+    score: u64,
+    acc_x100: u32, // accuracy in hundredths of a percent (10000 = 100.00%)
+    hp: f32,
+}
+
 pub struct Scene {
     pub argon: bool,
     /// Size of the cursor and its trail, 1 = the skin's own size.
     pub cursor_scale: f32,
     /// The cursor and its trail are drawn (they can be hidden to watch the followpoints alone).
     pub show_cursor: bool,
+    /// Draw judgements (300/100/50/miss) and HUD (combo, score, accuracy, health bar).
+    pub show_hud: bool,
+    /// Visible viewport edges in 640x480 view units `[left, top, right, bottom]` so HUD anchors flush to the screen edges on any aspect ratio.
+    pub view_bounds: [f32; 4],
+    /// Simulate periodic 100s, 50s, and misses with combo breaks and HP drops so all judgement sprites can be inspected.
+    pub imperfect: bool,
     /// The glow that flashes around a hit circle (off unless asked for).
     pub hit_lighting: bool,
     /// lazer's "snaking in" and "snaking out" slider settings (both on by default).
@@ -290,10 +319,19 @@ pub struct Scene {
     pub(crate) ball_tint: bool,
     /// The reverse arrow is the legacy default skin's (LegacyReverseArrow then turns it black on a light combo color).
     arrow_default: bool,
-    /// (time, position, linear_hold) keyframes of osu!lazer's `OsuAutoGenerator` cursor movement between objects.
-    cursor_keys: Vec<(f32, P, bool)>,
+    /// Cached skin.ini values so `Scene::build` never re-parses strings or hashes keys at 480 Hz.
+    anim_fps: f32,
+    skin_version: f32,
+    cursor_rotate: bool,
+    /// Running maximum of `objects[0..=i].end_time`, so `partition_point` never skips overlapping 2B/Aspire objects.
+    prefix_max_end: Vec<f32>,
+    /// (time, position, linear_hold, cumulative_distance) keyframes of osu!lazer's `OsuAutoGenerator` cursor movement.
+    cursor_keys: Vec<(f32, P, bool, f32)>,
+    /// Precomputed judgement + HUD timeline (rebuilt only on map load or `imperfect` toggle; zero per-frame allocations).
+    judges: Vec<JudgeEvent>,
+    score_overlap: f32,
+    combo_overlap: f32,
 }
-
 const OFF: P = lazer::FIELD_OFF;
 pub(crate) const OFF_X: f32 = lazer::FIELD_OFF[0];
 pub(crate) const OFF_Y: f32 = lazer::FIELD_OFF[1];
@@ -333,14 +371,32 @@ impl Scene {
         let overlap = crate::skin::hitcircle_overlap(&skin);
         let overlay_above = skin.flag("hitcircleoverlayabovenumber", "hitcircleoverlayabovenumer", true);
         let ball_tint = skin.flag("allowsliderballtint", "allowsliderballtint", false);
+        let anim_fps = skin.ini.get("general", "animationframerate").and_then(|s| s.parse().ok()).unwrap_or(60.0);
+        let skin_version = skin.version();
+        let cursor_rotate = skin.flag("cursorrotate", "cursorrotate", true);
         let arrow_default = match (skin.find("reversearrow"), crate::lazer_legacy::legacy_default_skin_dir()) {
             (Some((p, _)), Some(d)) => p.starts_with(d),
             _ => false,
         };
+        let mut max_end = f32::NEG_INFINITY;
+        let prefix_max_end: Vec<f32> = map
+            .objects
+            .iter()
+            .map(|o| {
+                max_end = max_end.max(o.end_time);
+                max_end
+            })
+            .collect();
+        let score_overlap = skin.ini.get("fonts", "scoreoverlap").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let combo_overlap = skin.ini.get("fonts", "combooverlap").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let judges = build_judges(&map, false);
         let mut s = Scene {
             argon,
             cursor_scale: 1.0,
             show_cursor: true,
+            show_hud: true,
+            view_bounds: [0.0, 0.0, 640.0, 480.0],
+            imperfect: false,
             hit_lighting: false,
             snake_in: true,
             snake_out: true,
@@ -360,23 +416,58 @@ impl Scene {
             overlay_above,
             ball_tint,
             arrow_default,
-            cursor_keys: vec![],
+            anim_fps,
+            skin_version,
+            cursor_rotate,
+            prefix_max_end,
+            cursor_keys: Vec::new(),
+            judges,
+            score_overlap,
+            combo_overlap,
         };
         s.cursor_keys = s.build_cursor_keys();
         s
     }
+    /// Refresh skin.ini-derived state (combo colors, flags, overlap, anim fps) and sheet in place for live overlay updates.
+    pub fn refresh_skin(&mut self, skin: Arc<Skin>, sheet: Arc<Sheet>) {
+        let argon = matches!(skin.style, crate::skin::Style::Argon { .. });
+        let mut colors: Vec<[f32; 3]> = if self.map_colours && !self.map.combo_colors.is_empty() { self.map.combo_colors.clone() } else { skin.combo_colors() };
+        if colors.is_empty() {
+            colors = if argon { crate::argon::COMBO.to_vec() } else { vec![[255.0, 192.0, 0.0], [0.0, 202.0, 0.0], [18.0, 124.0, 255.0], [242.0, 24.0, 57.0]] };
+        }
+        self.argon = argon;
+        self.colors = colors.iter().map(|c| [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0]).collect();
+        self.overlap = crate::skin::hitcircle_overlap(&skin);
+        self.overlay_above = skin.flag("hitcircleoverlayabovenumber", "hitcircleoverlayabovenumer", true);
+        self.ball_tint = skin.flag("allowsliderballtint", "allowsliderballtint", false);
+        self.anim_fps = skin.ini.get("general", "animationframerate").and_then(|s| s.parse().ok()).unwrap_or(60.0);
+        self.skin_version = skin.version();
+        self.cursor_rotate = skin.flag("cursorrotate", "cursorrotate", true);
+        self.score_overlap = skin.ini.get("fonts", "scoreoverlap").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        self.combo_overlap = skin.ini.get("fonts", "combooverlap").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        self.skin = skin;
+        self.sheet = sheet;
+    }
 
+    /// Toggle simulated imperfect play (periodic 100s, 50s, and misses with combo breaks and HP drops).
+    pub fn set_imperfect(&mut self, imperfect: bool) {
+        if self.imperfect != imperfect {
+            self.imperfect = imperfect;
+            self.judges = build_judges(&self.map, imperfect);
+        }
+    }
     /// Port of osu!lazer's `OsuAutoGenerator` cursor path:
     /// starts at (256, 500), waits until `start_time - max(0, preempt - 100)` (100 ms reaction time),
     /// then moves to the next object with `Easing.Out` (fast snap-out, settling on the target).
-    fn build_cursor_keys(&self) -> Vec<(f32, P, bool)> {
-        let mut k: Vec<(f32, P, bool)> = Vec::new();
+    fn build_cursor_keys(&self) -> Vec<(f32, P, bool, f32)> {
+        let mut k: Vec<(f32, P, bool, f32)> = Vec::new();
         let Some(first) = self.map.objects.first() else { return k };
         let reaction = 100.0f32;
         let move_window = (self.preempt - reaction).max(0.0);
         let mut last_t = first.time - 1500.0;
         let mut last_p: P = [256.0, 500.0];
-        k.push((last_t, last_p, true));
+        let mut cum = 0.0f32;
+        k.push((last_t, last_p, true, cum));
 
         for o in &self.map.objects {
             let target_p = if matches!(o.kind, Kind::Spinner) {
@@ -387,28 +478,33 @@ impl Scene {
             };
             let wait_t = o.time - move_window;
             if wait_t > last_t {
-                k.push((wait_t, last_p, true));
+                k.push((wait_t, last_p, true, cum));
                 last_t = wait_t;
             }
             if o.time >= last_t {
-                k.push((o.time, target_p, false));
+                cum += ((target_p[0] - last_p[0]).powi(2) + (target_p[1] - last_p[1]).powi(2)).sqrt();
+                k.push((o.time, target_p, false, cum));
                 last_t = o.time;
                 last_p = target_p;
             }
             match &o.kind {
-                Kind::Slider(_) => {
+                Kind::Slider(s) => {
                     let e = o.end_pos();
                     let p = self.map.stacked(o);
                     let off = [p[0] - o.pos[0], p[1] - o.pos[1]];
                     last_p = [e[0] + off[0], e[1] + off[1]];
                     last_t = o.end_time;
-                    k.push((last_t, last_p, true));
+                    cum += s.length * s.slides as f32;
+                    k.push((last_t, last_p, true, cum));
                 }
                 Kind::Spinner => {
-                    let a = self.spinner_info(o).cursor_angle(o.end_time);
-                    last_p = [256.0 + 50.0 * a.cos(), 192.0 + 50.0 * a.sin()];
+                    let sp = self.spinner_info(o);
+                    let a0 = sp.cursor_angle(o.time);
+                    let a1 = sp.cursor_angle(o.end_time);
+                    last_p = [256.0 + 50.0 * a1.cos(), 192.0 + 50.0 * a1.sin()];
                     last_t = o.end_time;
-                    k.push((last_t, last_p, true));
+                    cum += 50.0 * (a1 - a0).abs();
+                    k.push((last_t, last_p, true, cum));
                 }
                 Kind::Circle => {}
             }
@@ -416,6 +512,25 @@ impl Scene {
         k
     }
 
+    /// Cumulative distance the autoplay cursor has traveled up to `t`, used to anchor continuous trail dots in world space so they
+    /// stay fixed while fading instead of crawling forward with the cursor on every frame.
+    fn cursor_dist_at(&self, t: f32) -> f32 {
+        let k = &self.cursor_keys;
+        if k.is_empty() {
+            return 0.0;
+        }
+        let i = k.partition_point(|&(kt, ..)| kt <= t);
+        if i == 0 {
+            return k[0].3;
+        }
+        if i >= k.len() {
+            return k[k.len() - 1].3;
+        }
+        let ((t0, _, _, d0), (t1, _, hold, d1)) = (k[i - 1], k[i]);
+        let u = frac(t, t0, t1);
+        let u = if hold { u } else { ease_out_quad(u) };
+        d0 + (d1 - d0) * u
+    }
 
     /// lazer's CursorTrail: dots laid along the path the cursor took, one every `interval` units of distance, each fading
     /// for `life` ms as (1 - age / life)^exponent. With `avoid_near` nothing is drawn within one interval of the cursor.
@@ -427,8 +542,9 @@ impl Scene {
         let interval = interval.max(0.2);
         let rot_now = if legacy { self.cursor_rotation(t) } else { 0.0 };
         let mut prev = self.cursor_at(t);
-        // walk back along the path the cursor took, laying a dot every `interval` units of distance (also between samples)
-        let (mut acc, mut from_cursor) = (0.0f32, 0.0f32);
+        // Seed `acc` from cumulative world path distance so dots stay locked to fixed world positions instead of sliding with `t`.
+        let mut acc = interval - (self.cursor_dist_at(t).rem_euclid(interval));
+        let mut from_cursor = 0.0f32;
         let mut emitted = 0;
         let mut age = 1.0f32;
         while age <= life && emitted < 6000 {
@@ -486,14 +602,14 @@ impl Scene {
         if k.is_empty() {
             return [256.0, 192.0];
         }
-        let i = k.partition_point(|(kt, _, _)| *kt <= t);
+        let i = k.partition_point(|&(kt, ..)| kt <= t);
         if i == 0 {
             return k[0].1;
         }
         if i >= k.len() {
             return k[k.len() - 1].1;
         }
-        let ((t0, a, _), (t1, b, hold)) = (k[i - 1], k[i]);
+        let ((t0, a, _, _), (t1, b, hold, _)) = (k[i - 1], k[i]);
         let u = frac(t, t0, t1);
         // osu!lazer `Easing.Out` (OutQuad): fast initial snap towards the next hit object
         let u = if hold { u } else { ease_out_quad(u) };
@@ -534,6 +650,14 @@ impl Scene {
         out.sprites.push(SpriteDraw { pos: [pos[0] + OFF[0], pos[1] + OFF[1]], half: [hw, hh], rot, alpha, rect: [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32], tint, additive: false });
     }
 
+    /// Like `sprite`, but `pos` is already in 640x480 view coordinates (does not add playfield `OFF`).
+    fn sprite_view(&self, out: &mut Frame, name: &str, frame: usize, pos: P, scale: f32, rot: f32, alpha: f32, tint: Option<[f32; 3]>) {
+        let Some(e) = self.sheet.get(name) else { return };
+        let r = e.frames[frame.min(e.frames.len() - 1)];
+        let (hw, hh) = (r.w as f32 / e.ratio * scale * 0.5, r.h as f32 / e.ratio * scale * 0.5);
+        out.sprites.push(SpriteDraw { pos, half: [hw, hh], rot, alpha, rect: [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32], tint, additive: false });
+    }
+
     /// The colour of an object's combo, as osu!lazer picks it: the colours of the map itself go by `ComboIndexWithOffsets` (the map's
     /// beatmap skin), those of the skin by `ComboIndex`, which counts the first combo as 1 (so the first combo is the skin's second colour).
     pub(crate) fn combo_colour(&self, o: &HitObject) -> [f32; 3] {
@@ -549,7 +673,7 @@ impl Scene {
     /// The rotation of the legacy cursor at `t`, in radians: it turns once every 10 s (LegacyCursor.REVOLUTION_DURATION) unless
     /// the skin says CursorRotate: 0.
     pub(crate) fn cursor_rotation(&self, t: f32) -> f32 {
-        if self.skin.flag("cursorrotate", "cursorrotate", true) {
+        if self.cursor_rotate {
             (t / 10000.0).rem_euclid(1.0) * std::f32::consts::TAU
         } else {
             0.0
@@ -561,21 +685,33 @@ impl Scene {
     }
 
     pub(crate) fn number(&self, out: &mut Frame, n: u32, pos: P, scale: f32, alpha: f32) {
-        let digits: Vec<u32> = n.to_string().chars().filter_map(|c| c.to_digit(10)).collect();
-        let size = |d: u32| self.sheet.get(&format!("num{d}")).map(|e| (e.frames[0].w as f32 / e.ratio, e.frames[0].h as f32 / e.ratio));
+        const NUM_KEYS: [&str; 10] = ["num0", "num1", "num2", "num3", "num4", "num5", "num6", "num7", "num8", "num9"];
+        let mut buf = [0usize; 10];
+        let mut len = 0usize;
+        let mut v = n;
+        loop {
+            buf[len] = (v % 10) as usize;
+            len += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        buf[..len].reverse();
+        let size = |d: usize| self.sheet.get(NUM_KEYS[d]).map(|e| (e.frames[0].w as f32 / e.ratio, e.frames[0].h as f32 / e.ratio));
         let sc = if self.argon { scale } else { scale * 0.8 };
         let mut total = 0.0;
-        for d in &digits {
-            if let Some((w, _)) = size(*d) {
+        for &d in &buf[..len] {
+            if let Some((w, _)) = size(d) {
                 total += w - self.overlap;
             }
         }
         total += self.overlap;
         let mut x = -total * 0.5 * sc;
-        for d in &digits {
-            let Some((w, _)) = size(*d) else { continue };
+        for &d in &buf[..len] {
+            let Some((w, _)) = size(d) else { continue };
             let cx = x + w * 0.5 * sc;
-            self.sprite(out, &format!("num{d}"), 0, [pos[0] + cx, pos[1]], sc, 0.0, alpha, None);
+            self.sprite(out, NUM_KEYS[d], 0, [pos[0] + cx, pos[1]], sc, 0.0, alpha, None);
             x += (w - self.overlap) * sc;
         }
     }
@@ -592,8 +728,12 @@ impl Scene {
     fn circle_with(&self, out: &mut Frame, o: &HitObject, base: &str, pos: P, t: f32, appear: f32, hit_at: Option<f32>, show_number: bool, between: impl FnOnce(&mut Frame)) {
         let col = self.combo_colour(o);
         let name = if self.has(base) { base } else { "hitcircle" };
-        let overlay = format!("{name}overlay");
-        let overlay = if self.has(&overlay) { overlay } else if name == base { "hitcircleoverlay".to_string() } else { overlay };
+        let own_overlay = match name {
+            "sliderstartcircle" => "sliderstartcircleoverlay",
+            "sliderendcircle" => "sliderendcircleoverlay",
+            _ => "hitcircleoverlay",
+        };
+        let overlay = if self.has(own_overlay) { own_overlay } else if name == base { "hitcircleoverlay" } else { own_overlay };
         let mut alpha = if self.hidden {
             let fi = self.preempt * 0.4;
             let fo = self.preempt * 0.3;
@@ -613,7 +753,7 @@ impl Scene {
                 let u = frac(t, h, h + 240.0);
                 alpha = 1.0 - u;
                 sc *= 1.0 + 0.4 * ease_out_quad(u);
-                if self.skin.version() > 1.0 {
+                if self.skin_version > 1.0 {
                     num_alpha = 1.0 - frac(t, h, h + 60.0);
                 } else {
                     num_alpha = 1.0 - u;
@@ -628,13 +768,13 @@ impl Scene {
         self.sprite(out, name, 0, pos, sc, 0.0, alpha, Some(col));
         between(out);
         if !self.overlay_above {
-            self.sprite(out, &overlay, 0, pos, sc, 0.0, alpha, None);
+            self.sprite(out, overlay, 0, pos, sc, 0.0, alpha, None);
         }
         if show_number {
             self.number(out, o.number, pos, self.scale * num_scale, alpha.min(num_alpha));
         }
         if self.overlay_above {
-            self.sprite(out, &overlay, 0, pos, sc, 0.0, alpha, None);
+            self.sprite(out, overlay, 0, pos, sc, 0.0, alpha, None);
         }
     }
 
@@ -674,19 +814,29 @@ impl Scene {
 
 
     fn anim_fps(&self) -> f32 {
-        self.skin.ini.get("general", "animationframerate").and_then(|s| s.parse().ok()).unwrap_or(60.0)
+        self.anim_fps
     }
 
     pub fn build(&self, t: f32, out: &mut Frame) {
         out.clear();
         let map = &*self.map;
-        let first_visible = map.objects.partition_point(|o| o.end_time + 1000.0 < t);
-        let visible: Vec<usize> = (first_visible..map.objects.len()).take_while(|&i| map.objects[i].time - self.preempt <= t).collect();
+        let first_visible = self.prefix_max_end.partition_point(|&e| e + 1000.0 < t);
+        let mut visible = std::mem::take(&mut out.visible);
+        visible.clear();
+        for i in first_visible..map.objects.len() {
+            let o = &map.objects[i];
+            if o.time - self.preempt > t {
+                break;
+            }
+            if o.end_time + 1000.0 >= t {
+                visible.push(i);
+            }
+        }
 
         // follow points under everything
         if let Some(f) = &self.follow {
             let start = out.sprites.len();
-            let mut scratch = Vec::new();
+            let mut scratch = std::mem::take(&mut out.fp_scratch);
             for i in first_visible.saturating_sub(1)..map.objects.len().saturating_sub(1) {
                 let (a, b) = (&map.objects[i], &map.objects[i + 1]);
                 if b.time - 2000.0 > t {
@@ -719,12 +869,13 @@ impl Scene {
                     });
                 }
             }
+            out.fp_scratch = scratch;
             out.flush(start, false);
         }
 
         let slot_step = 1.0 / (visible.len() as f32 + 2.0);
-        let mut approaches: Vec<usize> = Vec::new();
-        // earlier objects end up on top: draw later ones first
+        let mut approaches = std::mem::take(&mut out.approaches);
+        approaches.clear();
         for (rank, &i) in visible.iter().enumerate().rev() {
             let o = &map.objects[i];
             let appear = o.time - self.preempt;
@@ -988,10 +1139,14 @@ impl Scene {
                 self.approach(out, o, map.stacked(o), t, o.time - self.preempt);
             }
         }
-        // the hit popups (300, GREAT with its rings) are left out of the preview, which is about the follow points
+        if self.show_hud {
+            self.draw_judgements_and_hud(out, t);
+        }
         // cursor trail then cursor
         if !self.show_cursor {
             out.flush(start, false);
+            out.visible = visible;
+            out.approaches = approaches;
             return;
         }
         let cs = self.cursor_scale;
@@ -1009,14 +1164,18 @@ impl Scene {
             const MAGIC: f32 = 1.6;
             let w = e.frames[0].w as f32 / e.ratio / MAGIC;
             if disjoint {
-                // lazer's LegacyCursorTrail without a cursormiddle: a part at the cursor every 1/60 s, nothing laid between them,
-                // plain blending, fading linearly over 150 ms
-                let mut age = 1000.0 / 60.0;
+                // lazer's LegacyCursorTrail without a cursormiddle: a part at the cursor every 1/60 s, anchored to fixed 60 Hz
+                // timestamps so dots stay in world space while fading smoothly at 480 Hz
+                const STEP: f32 = 1000.0 / 60.0;
+                let mut spawn = (t / STEP).floor() * STEP;
                 let rot_now = self.cursor_rotation(t);
-                while age < 150.0 {
-                    let a = 1.0 - age / 150.0;
-                    self.sprite(out, "cursortrail", 0, self.cursor_at(t - age), cs / MAGIC * self.cursor_expand(t - age), rot_now, a, None);
-                    age += 1000.0 / 60.0;
+                while t - spawn < 150.0 {
+                    let age = t - spawn;
+                    if age >= 0.5 {
+                        let a = 1.0 - age / 150.0;
+                        self.sprite(out, "cursortrail", 0, self.cursor_at(spawn), cs / MAGIC * self.cursor_expand(spawn), rot_now, a, None);
+                    }
+                    spawn -= STEP;
                 }
             } else {
                 // with a cursormiddle: additive, interpolated along the path, linear fade over 500 ms, nothing drawn near the cursor
@@ -1032,7 +1191,240 @@ impl Scene {
             self.sprite(out, "cursormiddle", 0, cp, cs, 0.0, 1.0, None);
         }
         out.flush(start, false);
+        out.visible = visible;
+        out.approaches = approaches;
     }
+
+    /// Draw animated hit judgements (`hit300`/`hit100`/`hit50`/`hit0`) and HUD (health bar, score, accuracy, combo)
+    /// using zero-allocation stack digit buffers.
+    fn draw_judgements_and_hud(&self, out: &mut Frame, t: f32) {
+        if self.judges.is_empty() {
+            return;
+        }
+        let argon_pro = matches!(self.skin.style, crate::skin::Style::Argon { pro: true });
+        // 1. Active judgements within [t - 600ms, t]
+        let lo = self.judges.partition_point(|e| e.time < t - 620.0);
+        let hi = self.judges.partition_point(|e| e.time <= t);
+        for ev in &self.judges[lo..hi] {
+            let age = t - ev.time;
+            if !(0.0..=600.0).contains(&age) {
+                continue;
+            }
+            if ev.kind == JudgeKind::Hit300 && argon_pro {
+                continue;
+            }
+            let key = match ev.kind {
+                JudgeKind::Hit300 => "hit300",
+                JudgeKind::Hit100 => "hit100",
+                JudgeKind::Hit50 => "hit50",
+                JudgeKind::Miss => "hit0",
+            };
+            let Some(e) = self.sheet.get(key) else { continue };
+            let fi = ((age * self.anim_fps / 1000.0) as usize).min(e.frames.len().saturating_sub(1));
+            let alpha = if age < 350.0 { 1.0 } else { 1.0 - frac(age, 350.0, 600.0) };
+            let (sc, dy, rot) = if ev.kind == JudgeKind::Miss {
+                let s = 1.6 - 0.6 * ease_out_quad(frac(age, 0.0, 120.0));
+                (s, 26.0 * (age / 600.0).powi(2), 0.14 * (age / 600.0))
+            } else {
+                let s = if age < 100.0 {
+                    0.6 + 0.5 * ease_out_quad(age / 100.0)
+                } else if age < 150.0 {
+                    1.1 - 0.2 * ((age - 100.0) / 50.0)
+                } else if age < 200.0 {
+                    0.9 + 0.1 * ((age - 150.0) / 50.0)
+                } else {
+                    1.0
+                };
+                (s, 0.0, 0.0)
+            };
+            // Note: `self.sprite` adds playfield `OFF`, so pass raw playfield `ev.pos`.
+            self.sprite(out, key, fi, [ev.pos[0], ev.pos[1] + dy], self.scale * 0.72 * sc, rot, alpha, None);
+        }
+        // 2. HUD state at `t`, anchored to the actual visible viewport edges (`self.view_bounds`) in view units.
+        let [vl, vt, vr, vb] = self.view_bounds;
+        let (combo, score, acc_x100, hp, last_t) = if hi > 0 {
+            let e = &self.judges[hi - 1];
+            (e.combo, e.score, e.acc_x100, e.hp, e.time)
+        } else {
+            (0, 0, 10000, 1.0, -1000.0)
+        };
+        const HUD: f32 = 0.625;
+        // Health bar (top-left, exact osu! legacy coordinates: scorebar-bg at (0,0), scorebar-colour at (3,10) in 640x480 space)
+        if let Some(bg) = self.sheet.get("scorebar-bg") {
+            let bw = bg.frames[0].w as f32 / bg.ratio * HUD;
+            let bh = bg.frames[0].h as f32 / bg.ratio * HUD;
+            self.sprite_view(out, "scorebar-bg", 0, [vl + bw * 0.5, vt + bh * 0.5], HUD, 0.0, 1.0, None);
+        }
+        if let Some(bar) = self.sheet.get("scorebar-colour") {
+            let f0 = bar.frames[0];
+            let frac_hp = hp.clamp(0.02, 1.0);
+            let cw = f0.w as f32 * frac_hp;
+            let disp_w = cw / bar.ratio * HUD;
+            let disp_h = f0.h as f32 / bar.ratio * HUD;
+            let x0 = vl + 3.0;
+            let y0 = vt + 10.0;
+            out.sprites.push(SpriteDraw {
+                pos: [x0 + disp_w * 0.5, y0 + disp_h * 0.5],
+                half: [disp_w * 0.5, disp_h * 0.5],
+                rot: 0.0,
+                alpha: 1.0,
+                rect: [f0.x as f32, f0.y as f32, f0.x as f32 + cw, (f0.y + f0.h) as f32],
+                tint: None,
+                additive: false,
+            });
+        }
+        // Score (top-right, 8 zero-padded digits, flush inside right edge)
+        let sc_keys = ["sc0", "sc1", "sc2", "sc3", "sc4", "sc5", "sc6", "sc7", "sc8", "sc9"];
+        if let Some(e0) = self.sheet.get("sc0") {
+            let mut digs = [0u8; 8];
+            let mut v = score.min(99_999_999);
+            for i in (0..8).rev() {
+                digs[i] = (v % 10) as u8;
+                v /= 10;
+            }
+            let sc = HUD * 0.86;
+            let score_h = e0.frames[0].h as f32 / e0.ratio * sc;
+            let mut x = vr - 8.0;
+            let sy = vt + 6.0 + score_h * 0.5;
+            for &d in digs.iter().rev() {
+                if let Some(e) = self.sheet.get(sc_keys[d as usize]) {
+                    let w = e.frames[0].w as f32 / e.ratio * sc;
+                    x -= w * 0.5;
+                    self.sprite_view(out, sc_keys[d as usize], 0, [x, sy], sc, 0.0, 1.0, None);
+                    x -= w * 0.5 - self.score_overlap * sc;
+                }
+            }
+            // Accuracy directly below score (e.g. "98.42%")
+            let acc_sc = HUD * 0.52;
+            let acc_h = e0.frames[0].h as f32 / e0.ratio * acc_sc;
+            let mut ax = vr - 8.0;
+            let ay = vt + 6.0 + score_h + 4.0 + acc_h * 0.5;
+            let draw_glyph = |ax: &mut f32, key: &str, out: &mut Frame| {
+                if let Some(e) = self.sheet.get(key) {
+                    let w = e.frames[0].w as f32 / e.ratio * acc_sc;
+                    *ax -= w * 0.5;
+                    self.sprite_view(out, key, 0, [*ax, ay], acc_sc, 0.0, 1.0, None);
+                    *ax -= w * 0.5 - self.score_overlap * acc_sc;
+                }
+            };
+            draw_glyph(&mut ax, "sc_pct", out);
+            let frac_part = acc_x100 % 100;
+            let whole_part = acc_x100 / 100;
+            draw_glyph(&mut ax, sc_keys[(frac_part % 10) as usize], out);
+            draw_glyph(&mut ax, sc_keys[((frac_part / 10) % 10) as usize], out);
+            draw_glyph(&mut ax, "sc_dot", out);
+            let mut wv = whole_part;
+            if wv == 0 {
+                draw_glyph(&mut ax, sc_keys[0], out);
+            } else {
+                while wv > 0 {
+                    draw_glyph(&mut ax, sc_keys[(wv % 10) as usize], out);
+                    wv /= 10;
+                }
+            }
+        }
+        // Combo (bottom-left, e.g. "124x") with pop-in scale on increment
+        if combo > 0 {
+            let cb_keys = ["cb0", "cb1", "cb2", "cb3", "cb4", "cb5", "cb6", "cb7", "cb8", "cb9"];
+            let use_cb = self.sheet.get("cb0").is_some();
+            let keys = if use_cb { &cb_keys } else { &sc_keys };
+            let x_key = if self.sheet.get("cb_x").is_some() { "cb_x" } else { "sc_x" };
+            if let Some(e0) = self.sheet.get(keys[0]) {
+                let pop = 1.0 + 0.16 * (1.0 - ease_out_quad(frac(t - last_t, 0.0, 130.0)));
+                let cs = HUD * 0.96 * pop;
+                let ch = e0.frames[0].h as f32 / e0.ratio * cs;
+                let mut buf = [0u8; 10];
+                let mut n = 0usize;
+                let mut v = combo;
+                while v > 0 && n < 10 {
+                    buf[n] = (v % 10) as u8;
+                    v /= 10;
+                    n += 1;
+                }
+                let mut cx = vl + 10.0;
+                let cy = vb - 10.0 - ch * 0.5;
+                for &d in buf[..n].iter().rev() {
+                    if let Some(e) = self.sheet.get(keys[d as usize]) {
+                        let w = e.frames[0].w as f32 / e.ratio * cs;
+                        cx += w * 0.5;
+                        self.sprite_view(out, keys[d as usize], 0, [cx, cy], cs, 0.0, 1.0, None);
+                        cx += w * 0.5 - self.combo_overlap * cs;
+                    }
+                }
+                if let Some(e) = self.sheet.get(x_key) {
+                    let w = e.frames[0].w as f32 / e.ratio * cs;
+                    cx += w * 0.5;
+                    self.sprite_view(out, x_key, 0, [cx, cy], cs, 0.0, 1.0, None);
+                }
+            }
+        }
+    }
+}
+
+fn build_judges(map: &Beatmap, imperfect: bool) -> Vec<JudgeEvent> {
+    let mut out = Vec::with_capacity(map.objects.len());
+    let mut combo = 0u32;
+    let mut score = 0u64;
+    let mut sum_w = 0u64;
+    let mut count = 0u64;
+    let mut hp = 1.0f32;
+    for (idx, o) in map.objects.iter().enumerate() {
+        let kind = if !imperfect {
+            JudgeKind::Hit300
+        } else if idx > 0 && idx % 19 == 18 {
+            JudgeKind::Miss
+        } else if idx > 0 && idx % 13 == 12 {
+            JudgeKind::Hit50
+        } else if idx > 0 && idx % 7 == 6 {
+            JudgeKind::Hit100
+        } else {
+            JudgeKind::Hit300
+        };
+        let extra_combo = match &o.kind {
+            Kind::Slider(s) => (s.slides * (1 + s.ticks.len() as u32)).max(1),
+            _ => 0,
+        };
+        let (base, w) = match kind {
+            JudgeKind::Hit300 => {
+                combo = combo.saturating_add(1 + extra_combo);
+                hp = (hp + 0.05).min(1.0);
+                (300u64, 300u64)
+            }
+            JudgeKind::Hit100 => {
+                combo = combo.saturating_add(1 + extra_combo);
+                hp = (hp + 0.02).min(1.0);
+                (100, 100)
+            }
+            JudgeKind::Hit50 => {
+                combo = combo.saturating_add(1);
+                hp = (hp - 0.03).max(0.15);
+                (50, 50)
+            }
+            JudgeKind::Miss => {
+                combo = 0;
+                hp = (hp - 0.18).max(0.12);
+                (0, 0)
+            }
+        };
+        score = score.saturating_add(base * (1 + (combo.saturating_sub(1) as u64) / 25));
+        sum_w += w;
+        count += 1;
+        let acc_x100 = ((sum_w * 10000) / (count * 300)).min(10000) as u32;
+        let pos = match &o.kind {
+            Kind::Slider(s) => {
+                // Exact same formula as `Scene::slider_ball` at the slider's final span end
+                let end_dist = if s.slides % 2 == 1 { s.length } else { 0.0 };
+                let p = s.path.at(end_dist).0;
+                let base = map.stacked(o);
+                let p0 = s.path.pts[0];
+                [base[0] + p[0] - p0[0], base[1] + p[1] - p0[1]]
+            }
+            Kind::Spinner => [256.0, 192.0],
+            Kind::Circle => map.stacked(o),
+        };
+        out.push(JudgeEvent { time: o.end_time, pos, kind, combo, score, acc_x100, hp });
+    }
+    out
 }
 
 /// When the autoplay holds a key down, as osu!lazer's OsuAutoGenerator plays it: a key goes down at the start of every object and up

@@ -165,6 +165,91 @@ pub fn skin_checks(dir: &Path, files: &[(String, PathBuf)]) -> Vec<SkinNote> {
         .collect();
     anim_notes.sort_by(|a, b| a.file.cmp(&b.file));
     notes.extend(anim_notes);
+    // font prefix completeness (HitCirclePrefix, ScorePrefix, ComboPrefix from skin.ini)
+    let ini_text = std::fs::read_to_string(dir.join("skin.ini")).unwrap_or_default();
+    let ini_val = |key: &str| -> Option<String> {
+        ini_text.lines().map(str::trim).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(key).then(|| v.split("//").next().unwrap_or("").trim().replace('\\', "/"))
+        }).filter(|v| !v.is_empty())
+    };
+    let lower_files: std::collections::HashSet<String> = files.iter().map(|(n, _)| n.to_lowercase().replace('\\', "/")).collect();
+    let has_glyph = |prefix: &str, glyph: &str| -> bool {
+        let p = prefix.to_lowercase();
+        let g1 = format!("{p}-{glyph}.png");
+        let g2 = format!("{p}-{glyph}@2x.png");
+        lower_files.contains(&g1) || lower_files.contains(&g2)
+    };
+    let mut checked_prefixes = std::collections::HashSet::new();
+    for (key, default_p, extra) in [
+        ("HitCirclePrefix", "default", &[][..]),
+        ("ScorePrefix", "score", &["comma", "dot", "percent", "x"][..]),
+        ("ComboPrefix", "score", &["x"][..]),
+    ] {
+        let custom = ini_val(key);
+        let prefix = custom.as_deref().unwrap_or(default_p);
+        if !checked_prefixes.insert((prefix.to_lowercase(), !extra.is_empty())) {
+            continue;
+        }
+        let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        let any_digit = digits.iter().any(|d| has_glyph(prefix, d));
+        if !any_digit && custom.is_none() {
+            continue;
+        }
+        let missing: Vec<&str> = digits.iter().chain(extra.iter()).copied().filter(|g| !has_glyph(prefix, g)).collect();
+        if !missing.is_empty() {
+            notes.push(note(
+                Some(format!("{prefix}-*")),
+                0.45,
+                format!("{key} \"{prefix}\" is missing glyphs: {}. osu! falls back to default digits for missing files.", missing.join(", ")),
+            ));
+        }
+    }
+    // non-skin bloat files (.psd, .xcf, .zip, Thumbs.db, etc.)
+    let mut bloat_count = 0usize;
+    let mut bloat_bytes = 0u64;
+    let mut bloat_sample: Vec<String> = Vec::new();
+    let mut scan_bloat = |d: &Path, prefix: &str| {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let low = name.to_lowercase();
+            let bad_ext = [".psd", ".psb", ".xcf", ".ai", ".afphoto", ".afdesign", ".clip", ".zip", ".rar", ".7z", ".bak", ".tmp"].iter().any(|ext| low.ends_with(ext));
+            let bad_sys = matches!(low.as_str(), "thumbs.db" | "desktop.ini" | ".ds_store");
+            if bad_ext || bad_sys {
+                bloat_count += 1;
+                bloat_bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                if bloat_sample.len() < 4 {
+                    bloat_sample.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+    };
+    scan_bloat(dir, "");
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()) {
+                scan_bloat(&e.path(), &format!("{name}/"));
+            }
+        }
+    }
+    if bloat_count > 0 {
+        let mb = bloat_bytes as f64 / 1_048_576.0;
+        let sz = if mb >= 0.1 { format!("{mb:.1} MB") } else { format!("{} KB", (bloat_bytes + 512) / 1024) };
+        let more = if bloat_count > bloat_sample.len() { format!(", and {} more", bloat_count - bloat_sample.len()) } else { String::new() };
+        notes.push(note(
+            Some("Skin folder".into()),
+            0.35,
+            format!("{bloat_count} non-skin files ({sz}: {}{more}) bloat the .osk without being used by osu!.", bloat_sample.join(", ")),
+        ));
+    }
     notes
 }
 
@@ -204,15 +289,15 @@ pub fn scan_skin(dir: &Path) -> ScanReport {
         by_key.insert(shown.to_lowercase(), p.clone());
     }
 
+    type FileStamp = (Option<std::time::SystemTime>, u64);
+    type CacheKey = (PathBuf, FileStamp, Option<(PathBuf, FileStamp)>);
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<CacheKey, Option<Result<ScanItem, ()>>>>> = std::sync::LazyLock::new(Default::default);
+    let stamp_of = |p: &Path| -> FileStamp { std::fs::metadata(p).ok().map_or((None, 0), |m| (m.modified().ok(), m.len())) };
+
     let total_files = files.len();
     let results: Vec<Option<Result<ScanItem, ()>>> = files
         .par_iter()
         .map(|(shown, path)| {
-            let img = edit::load_png(path).ok()?;
-            // Skip tiny 1x1 or 2x2 blank/sentinel PNGs commonly used in osu! skins.
-            if img.w <= 2 && img.h <= 2 {
-                return Some(Err(()));
-            }
             let lower = shown.to_lowercase();
             let pair_2x = if !lower.ends_with("@2x.png") && lower.ends_with(".png") {
                 let key_2x = format!("{}@2x.png", &lower[..lower.len() - 4]);
@@ -220,11 +305,26 @@ pub fn scan_skin(dir: &Path) -> ScanReport {
             } else {
                 None
             };
-            let item = analyze_image(path, shown, &img, pair_2x.as_deref());
-            item.map(Ok)
+            let key: CacheKey = (path.clone(), stamp_of(path), pair_2x.as_ref().map(|p| (p.clone(), stamp_of(p))));
+            if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return hit.clone();
+            }
+            let res = (|| -> Option<Result<ScanItem, ()>> {
+                let img = edit::load_png(path).ok()?;
+                // Skip tiny 1x1 or 2x2 blank/sentinel PNGs commonly used in osu! skins.
+                if img.w <= 2 && img.h <= 2 {
+                    return Some(Err(()));
+                }
+                analyze_image(path, shown, &img, pair_2x.as_deref()).map(Ok)
+            })();
+            let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if c.len() > 2048 {
+                c.clear();
+            }
+            c.insert(key, res.clone());
+            res
         })
         .collect();
-
     let mut skipped_blank = 0usize;
     let mut flagged = Vec::new();
     for r in results.into_iter().flatten() {

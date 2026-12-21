@@ -412,7 +412,7 @@ pub fn draw_page(ui: &mut Ui, doc: &mut SkinIniDoc, has_dir: bool) -> bool {
     ch |= th::switch_row(ui, "ini_hco", "Hit circle overlay above number", &mut doc.hit_circle_overlay_above_number);
     ch |= th::switch_row(ui, "ini_sbt", "Allow slider ball tint", &mut doc.allow_slider_ball_tint);
     ch |= th::switch_row(ui, "ini_sbf", "Flip slider ball on reverse", &mut doc.slider_ball_flip);
-    ch |= th::switch_row(ui, "ini_lhs", "Layered hit sounds", &mut doc.layered_hit_sounds);
+    ch |= th::switch_row(ui, "ini_lhs", "Layered hitsounds", &mut doc.layered_hit_sounds);
     ch |= th::switch_row(ui, "ini_cbr", "Random combo burst order", &mut doc.combo_burst_random);
     ch |= th::text_row(ui, "ini_cbs", "Custom combo burst sounds (e.g. 50, 100)", &mut doc.custom_combo_burst_sounds).changed();
     ch |= th::switch_row(ui, "ini_sfp", "Spinner fade playfield", &mut doc.spinner_fade_playfield);

@@ -43,6 +43,8 @@ enum Bg {
 struct Diff {
     version: String,
     stars: f32,
+    ar: f32,
+    cs: f32,
     bpm: f64,
     length: f64,
     last_played: Option<i64>,
@@ -55,6 +57,8 @@ struct Set {
     artist: String,
     title: String,
     creator: String,
+    /// Stable identifier for favorites (`artist|title|creator` lowercase).
+    fav_key: String,
     /// Artist, title and mapper in lower case, for the search.
     hay: String,
     bg: Bg,
@@ -256,6 +260,7 @@ pub struct Picker {
     pub open: bool,
     lib: Option<Lib>,
     query: String,
+    fav_only: bool,
     focus: bool,
     index: HashMap<Lib, Arc<Index>>,
     loading: HashSet<Lib>,
@@ -418,6 +423,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
                         None => (Bg::None, String::new()),
                     };
                     sets.push(Set {
+                        fav_key: lower3(&m.artist, &m.title, &m.creator),
                         hay: lower3(&m.artist, &m.title, &m.creator),
                         artist: m.artist.clone(),
                         title: m.title.clone(),
@@ -432,7 +438,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
                     });
                     sets.len() - 1
                 });
-                sets[si].diffs.push(Diff { hay: m.version.to_lowercase(), version: m.version.clone(), stars: m.stars, bpm: m.bpm, length: m.length, last_played: m.last_played, src: Src::Lazer { set: m.set, name: m.file.clone() } });
+                sets[si].diffs.push(Diff { hay: m.version.to_lowercase(), version: m.version.clone(), stars: m.stars, ar: m.ar, cs: m.cs, bpm: m.bpm, length: m.length, last_played: m.last_played, src: Src::Lazer { set: m.set, name: m.file.clone() } });
             }
             lazer = Some(lib.clone());
         }
@@ -449,6 +455,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
                 let path = songs_dir.join(folder).join(file);
                 let si = *of_folder.entry(folder.to_lowercase()).or_insert_with(|| {
                     sets.push(Set {
+                        fav_key: lower3(&artist, &title, &creator),
                         hay: lower3(&artist, &title, &creator),
                         artist: artist.clone(),
                         title: title.clone(),
@@ -470,6 +477,8 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
                     hay: version.to_lowercase(),
                     version,
                     stars: m.map_or(0.0, |m| m.stars),
+                    ar: m.map_or(0.0, |m| m.ar),
+                    cs: m.map_or(0.0, |m| m.cs),
                     bpm: m.map_or(0.0, |m| m.bpm),
                     length: m.map_or(0.0, |m| m.length),
                     last_played: m.and_then(|m| m.last_played),
@@ -616,7 +625,13 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         }
         ui.add_space(GAP);
         let (sr, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
-        let search = th::search_field(ui, sr, &mut st.maps.query, "Search by title, artist, mapper or difficulty");
+        let fav_w = 108.0;
+        let search_r = Rect::from_min_max(sr.min, Pos2::new((sr.right() - fav_w - 8.0).max(sr.left() + 80.0), sr.max.y));
+        let fav_r = Rect::from_min_size(Pos2::new(search_r.right() + 8.0, sr.center().y - 14.0), Vec2::new(fav_w, 28.0));
+        let search = th::search_field(ui, search_r, &mut st.maps.query, "Search title, artist, mapper, or filters: ar>9 stars>6 bpm>=180 length<90 fav");
+        if th::pill(ui, fav_r, "maps-fav-only", "★ Favorites", st.maps.fav_only, true, "Show only favorited maps") {
+            st.maps.fav_only = !st.maps.fav_only;
+        }
         ui.add_space(GAP);
         if st.maps.focus {
             search.request_focus();
@@ -657,8 +672,8 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
     }
 }
 
-/// What `filter` was asked: the library, the search (lowercase), the order, turned round or not, and the open set.
-type FilterKey = (Lib, String, Sort, bool, Option<usize>);
+/// What `filter` was asked: the library, the search (lowercase), favorites-only flag, favorites count/hash, the order, turned round or not, and the open set.
+type FilterKey = (Lib, String, bool, u64, Sort, bool, Option<usize>);
 
 /// The list for a search: its rows (each with where it starts) and its height, and how many sets and difficulties match.
 struct Filtered {
@@ -668,13 +683,86 @@ struct Filtered {
     diffs: usize,
 }
 
+#[derive(Clone, Copy)]
+enum NumField {
+    Stars,
+    Ar,
+    Cs,
+    Bpm,
+    Length,
+}
+
+#[derive(Clone, Copy)]
+enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+fn parse_num_filter(token: &str) -> Option<(NumField, Cmp, f64)> {
+    for (prefix, field) in [("stars", NumField::Stars), ("sr", NumField::Stars), ("ar", NumField::Ar), ("cs", NumField::Cs), ("bpm", NumField::Bpm), ("length", NumField::Length), ("len", NumField::Length)] {
+        let Some(rest) = token.strip_prefix(prefix) else { continue };
+        let (cmp, num_s) = if let Some(s) = rest.strip_prefix("<=") {
+            (Cmp::Le, s)
+        } else if let Some(s) = rest.strip_prefix(">=") {
+            (Cmp::Ge, s)
+        } else if let Some(s) = rest.strip_prefix('<') {
+            (Cmp::Lt, s)
+        } else if let Some(s) = rest.strip_prefix('>') {
+            (Cmp::Gt, s)
+        } else if let Some(s) = rest.strip_prefix('=') {
+            (Cmp::Eq, s)
+        } else {
+            continue;
+        };
+        if let Ok(v) = num_s.parse::<f64>() {
+            return Some((field, cmp, v));
+        }
+    }
+    None
+}
+
+fn matches_num(d: &Diff, field: NumField, cmp: Cmp, val: f64) -> bool {
+    let x = match field {
+        NumField::Stars => d.stars as f64,
+        NumField::Ar => d.ar as f64,
+        NumField::Cs => d.cs as f64,
+        NumField::Bpm => d.bpm,
+        // length is stored in ms; users type seconds (e.g. length<90)
+        NumField::Length => d.length / 1000.0,
+    };
+    if x <= 0.0 && matches!(field, NumField::Stars | NumField::Ar | NumField::Cs | NumField::Bpm) {
+        return false;
+    }
+    match cmp {
+        Cmp::Lt => x < val,
+        Cmp::Le => x <= val,
+        Cmp::Gt => x > val,
+        Cmp::Ge => x >= val,
+        Cmp::Eq => (x - val).abs() < 0.05,
+    }
+}
+
 /// The sets that match the search `q` (lowercase), in `sort`'s order, as rows: with a search, each set with its difficulties that
 /// match; without one, only the `expanded` set's. Sorted by difficulty, each difficulty is a row of its own.
-fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize>) -> Filtered {
-    // which names have each term: one pass over all of them for each term
+fn filter(ix: &Index, q: &str, fav_only: bool, favs: &HashSet<&str>, sort: Sort, reverse: bool, expanded: Option<usize>) -> Filtered {
     let flat = ix.flat();
-    let terms: Vec<Vec<bool>> = q
-        .split_whitespace()
+    let mut text_terms: Vec<&str> = Vec::new();
+    let mut num_filters: Vec<(NumField, Cmp, f64)> = Vec::new();
+    let mut want_fav = fav_only;
+    for t in q.split_whitespace() {
+        if matches!(t, "fav" | "favorite" | "favorites" | "star" | "starred") {
+            want_fav = true;
+        } else if let Some(nf) = parse_num_filter(t) {
+            num_filters.push(nf);
+        } else {
+            text_terms.push(t);
+        }
+    }
+    let terms: Vec<Vec<bool>> = text_terms
+        .into_iter()
         .map(|t| {
             let finder = memchr::memmem::Finder::new(t);
             let mut hit = vec![false; flat.ends.len()];
@@ -689,6 +777,7 @@ fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize
             hit
         })
         .collect();
+    let filtering = !terms.is_empty() || !num_filters.is_empty() || want_fav;
     let mut rows = Vec::new();
     let mut f = Filtered { rows: Arc::default(), height: 0.0, sets: 0, diffs: 0 };
     let mut rest: Vec<&Vec<bool>> = Vec::with_capacity(terms.len());
@@ -696,11 +785,14 @@ fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize
     for &(si, d) in ix.order(sort, reverse) {
         let si = si as usize;
         let s = &ix.sets[si];
+        if want_fav && !favs.contains(s.fav_key.as_str()) {
+            continue;
+        }
         // the terms the set itself does not have must each be in the difficulty's name
         let first = flat.first[si] as usize;
         rest.clear();
         rest.extend(terms.iter().filter(|t| !t[first]));
-        let fits = |d: usize| rest.iter().all(|t| t[first + 1 + d]);
+        let fits = |d: usize| rest.iter().all(|t| t[first + 1 + d]) && num_filters.iter().all(|&(nf, c, v)| matches_num(&s.diffs[d], nf, c, v));
         if sort == Sort::Difficulty {
             if fits(d as usize) {
                 rows.push((Row::Single(si, d as usize), f.height));
@@ -713,7 +805,7 @@ fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize
             continue;
         }
         let at = rows.len();
-        let open = !terms.is_empty() || expanded == Some(si);
+        let open = filtering || expanded == Some(si);
         let mut n = 0;
         for d in (0..s.diffs.len()).filter(|&d| fits(d)) {
             if n == 0 {
@@ -739,13 +831,21 @@ fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize
 /// The sets that match the search, each with its picture, and the difficulties of the open set (or all that match a search).
 fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h: f32) {
     let q = st.maps.query.trim().to_lowercase();
+    let fav_only = st.maps.fav_only;
     let sort = if st.cfg.map_sort.available(lib) { st.cfg.map_sort } else { Sort::Title };
     let reverse = st.cfg.map_sort_reverse;
-    let searching = !q.is_empty();
+    let searching = !q.is_empty() || fav_only;
     let expanded = st.maps.expanded.filter(|(l, _)| *l == lib).map(|(_, s)| s);
-    let key = (lib, q, sort, reverse, expanded);
+    let mut fav_hash = st.cfg.favorite_maps.len() as u64;
+    for k in &st.cfg.favorite_maps {
+        for b in k.bytes() {
+            fav_hash = fav_hash.wrapping_mul(1099511628211).wrapping_add(b as u64);
+        }
+    }
+    let key = (lib, q, fav_only, fav_hash, sort, reverse, expanded);
     if st.maps.filtered.as_ref().is_none_or(|(k, _)| *k != key) {
-        let f = filter(&ix, &key.1, sort, reverse, expanded);
+        let favs: HashSet<&str> = st.cfg.favorite_maps.iter().map(|s| s.as_str()).collect();
+        let f = filter(&ix, &key.1, fav_only, &favs, sort, reverse, expanded);
         st.maps.filtered = Some((key, f));
     }
     let (n_sets, n_diffs) = st.maps.filtered.as_ref().map_or((0, 0), |(_, f)| (f.sets, f.diffs));
@@ -810,7 +910,9 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
     };
     let mut toggle: Option<usize> = None;
     let mut picked: Option<(usize, usize)> = None;
+    let mut toggle_fav: Option<String> = None;
     let mut want: Vec<usize> = Vec::new();
+    let fav_set: HashSet<&str> = st.cfg.favorite_maps.iter().map(|s| s.as_str()).collect();
     let list_h = (ui.available_height() - footer_h).max(80.0);
     ui.allocate_ui(Vec2::new(w, list_h), |ui| {
         egui::ScrollArea::vertical().id_salt(("maps-list", lib as u8)).auto_shrink([false, false]).max_height(list_h).show_viewport(ui, |ui, view| {
@@ -855,11 +957,20 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
                             }
                         }
                         let x = pic.right() + 14.0;
-                        let tw = card.right() - x - 30.0;
+                        let tw = card.right() - x - 56.0;
                         let tf = FontId::new(16.0, th::semibold());
                         ui.painter().text(Pos2::new(x, card.top() + 18.0), Align2::LEFT_CENTER, th::fit_text(ui.painter(), &s.title, &tf, tw), tf, CONTENT1);
                         let af = FontId::new(13.5, egui::FontFamily::Proportional);
                         ui.painter().text(Pos2::new(x, card.top() + 37.0), Align2::LEFT_CENTER, th::fit_text(ui.painter(), &s.artist, &af, tw), af, CONTENT2);
+                        // Favorite star button on the right
+                        let is_fav = fav_set.contains(s.fav_key.as_str());
+                        let fav_btn = Rect::from_center_size(Pos2::new(card.right() - if !searching && s.diffs.len() > 1 && one.is_none() { 42.0 } else { 20.0 }, card.center().y), Vec2::splat(26.0));
+                        let fav_resp = ui.interact(fav_btn, id.with("fav"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if is_fav { "Remove from favorites" } else { "Add to favorites" });
+                        let fav_col = if is_fav { Color32::from_rgb(0xff, 0xcc, 0x33) } else if fav_resp.hovered() { CONTENT1 } else { Color32::from_white_alpha(65) };
+                        ui.painter().text(fav_btn.center(), Align2::CENTER_CENTER, if is_fav { "★" } else { "☆" }, FontId::new(16.0, egui::FontFamily::Proportional), fav_col);
+                        if fav_resp.clicked() {
+                            toggle_fav = Some(s.fav_key.clone());
+                        }
                         let mf = FontId::new(12.5, th::light());
                         let n = s.diffs.len();
                         if let Some(di) = one {
@@ -871,8 +982,8 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
                             ui.painter().text(star.center(), Align2::CENTER_CENTER, txt, FontId::new(11.0, th::semibold()), if d.stars < 6.5 { Color32::from_rgb(0x18, 0x16, 0x20) } else { CONTENT1 });
                             let meta = if d.version.is_empty() { format!("mapped by {}", s.creator) } else { format!("{}  ·  mapped by {}", d.version, s.creator) };
                             let mx = star.right() + 8.0;
-                            ui.painter().text(Pos2::new(mx, star.center().y), Align2::LEFT_CENTER, th::fit_text(ui.painter(), &meta, &mf, card.right() - mx - 12.0), mf, LIGHT3);
-                            if resp.clicked() {
+                            ui.painter().text(Pos2::new(mx, star.center().y), Align2::LEFT_CENTER, th::fit_text(ui.painter(), &meta, &mf, card.right() - mx - 42.0), mf, LIGHT3);
+                            if resp.clicked() && !fav_resp.clicked() {
                                 picked = Some((*si, di));
                             }
                             continue;
@@ -884,7 +995,7 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
                             let pts = if open { vec![c + Vec2::new(-5.0, -2.5), c + Vec2::new(0.0, 2.5), c + Vec2::new(5.0, -2.5)] } else { vec![c + Vec2::new(-2.5, -5.0), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.5, 5.0)] };
                             ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, CONTENT2)));
                         }
-                        if resp.clicked() {
+                        if resp.clicked() && !fav_resp.clicked() {
                             // a set with one difficulty plays it at once; otherwise it opens to show them
                             if n == 1 {
                                 picked = Some((*si, 0));
@@ -922,6 +1033,13 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
         let s = &ix.sets[si];
         let tx = st.tx.clone();
         st.maps.want_thumb(&tx, &s.bg_key, &s.bg);
+    }
+    if let Some(fk) = toggle_fav {
+        if let Some(i) = st.cfg.favorite_maps.iter().position(|x| x == &fk) {
+            st.cfg.favorite_maps.remove(i);
+        } else {
+            st.cfg.favorite_maps.push(fk);
+        }
     }
     if let Some(si) = toggle {
         st.maps.expanded = if expanded == Some(si) { None } else { Some((lib, si)) };

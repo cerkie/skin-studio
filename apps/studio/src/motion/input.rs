@@ -68,21 +68,23 @@ pub(super) fn keyboard(ui: &mut Ui, st: &mut Studio, total: f32, step: f32) {
     if consume(Key::Space) {
         st.anim.playing = !st.anim.playing;
     }
-    let k = if shift { 10.0 } else { 1.0 };
-    if consume_with(ui, Key::ArrowLeft) {
-        nudge(st, -step * k, 0.0, total);
-    }
-    if consume_with(ui, Key::ArrowRight) {
-        nudge(st, step * k, 0.0, total);
-    }
-    if st.motion.curves && st.motion.prop != COLOR_LANE {
-        let (lo, hi) = st.motion.vrange.unwrap_or_else(|| value_range(st, LANES[st.motion.prop].0, total));
-        let vs = nice_step((hi - lo) / 200.0) as f64 * k as f64;
-        if consume_with(ui, Key::ArrowUp) {
-            nudge(st, 0.0, vs, total);
+    if !st.motion.sel.is_empty() {
+        let k = if shift { 10.0 } else { 1.0 };
+        if consume_with(ui, Key::ArrowLeft) {
+            nudge(st, -step * k, 0.0, total);
         }
-        if consume_with(ui, Key::ArrowDown) {
-            nudge(st, 0.0, -vs, total);
+        if consume_with(ui, Key::ArrowRight) {
+            nudge(st, step * k, 0.0, total);
+        }
+        if st.motion.curves && st.motion.prop != COLOR_LANE {
+            let (lo, hi) = st.motion.vrange.unwrap_or_else(|| value_range(st, LANES[st.motion.prop].0, total));
+            let vs = nice_step((hi - lo) / 200.0) as f64 * k as f64;
+            if consume_with(ui, Key::ArrowUp) {
+                nudge(st, 0.0, vs, total);
+            }
+            if consume_with(ui, Key::ArrowDown) {
+                nudge(st, 0.0, -vs, total);
+            }
         }
     }
 }

@@ -7,16 +7,24 @@ const SIDEBAR_W: f32 = 152.0;
 /// The whole skin editor under the toolbar: a panel on the left that is laid out like the one of the Followpoints tab (a rail of pages and the
 /// page next to it), the picture on the right.
 pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
+    ed.live_viewport = None;
     // (the 1x / @2x switch in the Zoom menu is kept with the other choices)
     if ed.pair_zoom != h.cfg.pair_zoom {
         h.cfg.pair_zoom = ed.pair_zoom;
     }
-    // what the Skin list asked for in the last frame
     if std::mem::take(&mut ed.close_requested) {
-        ed.close_skin();
+        if ed.unsaved_count() > 0 {
+            h.confirm(crate::studio::PendingConfirm::CloseSkin);
+        } else {
+            ed.close_skin();
+        }
     }
     if let Some(p) = ed.open_requested.take() {
-        open_preview_skin(ed, h, &p);
+        if ed.unsaved_count() > 0 {
+            h.confirm(crate::studio::PendingConfirm::OpenSkin(p));
+        } else {
+            open_preview_skin(ed, h, &p);
+        }
     }
     // Ctrl+Z/Y for the edit list, plus canvas shortcuts (F/0 = Fit, 1 = 100%, B/\ = Before/After, S = Split) when not typing or in a popup
     if !root.ctx().memory(|m| m.focused().is_some()) {
@@ -36,12 +44,16 @@ pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
         if redo_k {
             if ed.page == SkinPage::Create {
                 ed.creator.redo();
+            } else if ed.page == SkinPage::Sounds {
+                ed.sounds.do_redo();
             } else {
                 ed.redo(&tx);
             }
         } else if undo_k {
             if ed.page == SkinPage::Create {
                 ed.creator.undo();
+            } else if ed.page == SkinPage::Sounds {
+                ed.sounds.do_undo();
             } else {
                 ed.undo(&tx);
             }
@@ -78,7 +90,13 @@ pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
             ui.add_space(10.0);
             let mut item = |ui: &mut Ui, page: SkinPage, name: &str, icon: usize| {
                 let resp = th::sidebar_item(ui, name, icon, ed.page == page && !searching);
-                let show_dot = (page == SkinPage::Ini && ed.ini.dirty) || (page == SkinPage::Create && ed.creator.dirty);
+                let show_dot = match page {
+                    SkinPage::Edits => ed.dirty || !ed.stash.is_empty(),
+                    SkinPage::Sounds => ed.sounds.has_unsaved(),
+                    SkinPage::Ini => ed.ini.dirty,
+                    SkinPage::Create => ed.creator.dirty,
+                    _ => false,
+                };
                 if show_dot {
                     ui.painter().circle_filled(Pos2::new(resp.rect.right() - 18.0, resp.rect.center().y), 3.0, Color32::from_rgb(0xff, 0xad, 0x4d));
                 }
@@ -121,6 +139,7 @@ pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
             SkinPage::Elements => elements_page(ui, ed, h, body),
             SkinPage::Create => scrolled(ui, "skin-create", body, |ui| create_page(ui, ed, h)),
             SkinPage::Edits => scrolled(ui, "skin-edits", body, |ui| edits_page(ui, ed, h)),
+            SkinPage::Sounds => crate::skin_sounds::sounds_page(ui, ed, h, body),
             SkinPage::Scan => scrolled(ui, "skin-scan", body, |ui| scan_page(ui, ed, h)),
             SkinPage::Ini => scrolled(ui, "skin-ini", body, |ui| ini_page(ui, ed, h)),
             SkinPage::Output => scrolled(ui, "skin-output", body, |ui| output_page(ui, ed, h)),
@@ -128,7 +147,8 @@ pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
         }
     });
     restore();
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BACKGROUND6)).show(root, |ui| {
+    let central_fill = if ed.live_preview && ed.dir.is_some() { Color32::TRANSPARENT } else { BACKGROUND6 };
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(central_fill)).show(root, |ui| {
         canvas(ui, ed, h);
     });
 }
@@ -136,7 +156,7 @@ pub fn draw(root: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
 /// The rail's pages in their groups: the elements and their edits; what works on the skin as a whole; how it is written out. (Create
 /// has the bottom of the rail.)
 const RAIL: [&[(SkinPage, &str, usize)]; 3] = [
-    &[(SkinPage::Elements, "Elements", 1), (SkinPage::Edits, "Edits", 5)],
+    &[(SkinPage::Elements, "Elements", 1), (SkinPage::Edits, "Edits", 5), (SkinPage::Sounds, "Sounds", 12)],
     &[(SkinPage::Mix, "Mix", 11), (SkinPage::Scan, "Scan", 7), (SkinPage::Ini, "skin.ini", 3)],
     &[(SkinPage::Output, "Output", 9)],
 ];
@@ -146,10 +166,11 @@ const SEARCHABLE: &[(SkinPage, &str)] = &[
     (SkinPage::Elements, "Elements list filter"), (SkinPage::Elements, "Skin to edit"), (SkinPage::Elements, "Open a skin (.osk)"), (SkinPage::Elements, "Open a skin folder"), (SkinPage::Elements, "Open a picture"),
     (SkinPage::Edits, "Add an edit"), (SkinPage::Edits, "Carry edits to the next element"), (SkinPage::Edits, "Filter presets"), (SkinPage::Edits, "Save current edits as preset"), (SkinPage::Edits, "Apply saved preset"),
     (SkinPage::Edits, "Batch apply to all elements"), (SkinPage::Edits, "Undo the last batch"), (SkinPage::Edits, "Remove every edit"),
+    (SkinPage::Sounds, "Hitsounds waveform leading silence trim normalize WAV"),
     (SkinPage::Mix, "Bring parts of another skin into this one"), (SkinPage::Mix, "Make a new skin of parts"),
     (SkinPage::Scan, "Scan the skin for problems"), (SkinPage::Scan, "Missing elements"),
     (SkinPage::Ini, "Skin name"), (SkinPage::Ini, "Author"), (SkinPage::Ini, "Skin version"), (SkinPage::Ini, "Cursor: expand, centre, rotate"), (SkinPage::Ini, "Combo colors"), (SkinPage::Ini, "Slider border, track and ball colors"),
-    (SkinPage::Ini, "Fonts: hit circle, score and combo prefix and overlap"), (SkinPage::Ini, "Layered hit sounds"), (SkinPage::Ini, "Spinner settings"), (SkinPage::Ini, "Song select text colors"),
+    (SkinPage::Ini, "Fonts: hit circle, score and combo prefix and overlap"), (SkinPage::Ini, "Layered hitsounds"), (SkinPage::Ini, "Spinner settings"), (SkinPage::Ini, "Song select text colors"),
     (SkinPage::Output, "Output format, dither"), (SkinPage::Output, "Save the 1x with the @2x"), (SkinPage::Output, "Scale full skin @2x 1x"), (SkinPage::Output, "Generate missing @2x from 1x"),
     (SkinPage::Output, "Generate missing 1x from @2x"), (SkinPage::Output, "Upscale mode"), (SkinPage::Output, "Backups"), (SkinPage::Output, "Restore all original backups"),
     (SkinPage::Create, "Create a new element"), (SkinPage::Create, "Element templates"), (SkinPage::Create, "Layers"),
@@ -176,7 +197,8 @@ fn search_page(ui: &mut Ui, ed: &mut SkinEditor, body: Rect) {
         }
     });
     let rest = Rect::from_min_max(Pos2::new(body.left(), boxr.bottom()), body.max);
-    let q = crate::ui::search_query(&ed.search);
+    let q = crate::ui::search_query(&ed.search)
+        .replace("fps", "framerate");
     if q.is_empty() {
         return;
     }
@@ -413,7 +435,6 @@ pub fn open_preview_skin(ed: &mut SkinEditor, h: &mut Host, dir: &Path) {
         Ok(()) => {
             let tx = h.tx.clone();
             ed.load_thumbs(&tx);
-            *h.status = format!("{} elements", ed.files.len());
         }
         Err(e) => *h.status = e,
     }

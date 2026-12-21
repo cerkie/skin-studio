@@ -56,12 +56,12 @@ pub enum SkinPage {
     Elements,
     Create,
     Edits,
+    Sounds,
     Scan,
     Ini,
     Output,
     Mix,
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Show {
     After,
@@ -131,8 +131,15 @@ struct Job {
     output: edit::Output,
 }
 
+/// Action requested from the live in-game preview toolbar inside the skin editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LiveAction {
+    TogglePlay,
+    NewMap,
+    NextSpinner,
+    ToggleHud,
+}
 pub struct SkinEditor {
-    /// The skin folder being edited (an .osk is unpacked into a folder of its own first), and its pictures.
     pub dir: Option<PathBuf>,
     pub packed_from: Option<PathBuf>,
     pub files: Vec<AssetFile>,
@@ -196,8 +203,8 @@ pub struct SkinEditor {
     pub preset_name: String,
     pub presets: Vec<(String, Vec<Op>)>,
     presets_loaded: bool,
-    /// The unsaved edits of the pictures left for another (with their undo and redo), so switching pictures in a skin never drops work.
-    stash: HashMap<PathBuf, (Vec<Step>, Vec<Vec<Step>>, Vec<Vec<Step>>)>,
+    /// The unsaved edits of the pictures left for another (with their undo, redo, and last rendered preview), so switching pictures never drops work.
+    stash: HashMap<PathBuf, (Vec<Step>, Vec<Vec<Step>>, Vec<Vec<Step>>, Option<Arc<Img>>)>,
     /// The files of the skin still being put in its folder (see `Filling`).
     copying: Option<Arc<Filling>>,
     /// Asked for while a page was being drawn (the Skin list: close the skin, or open another): done at the start of the next frame.
@@ -215,36 +222,107 @@ pub struct SkinEditor {
     pub last_mix: bool,
     /// The Mix page: parts of another skin brought into this one, or made into a new skin.
     pub mix: crate::skin_mix::MixState,
+    /// The Sounds page: hitsound auditioning, waveform inspection, leading-silence trimming, normalization, WAV export.
+    pub sounds: crate::skin_sounds::SoundsState,
     /// The rail's search (of the pages, their settings and the edits): what is typed, whether its box is open, and whether the box
     /// is to take the keyboard.
     pub search: String,
     pub search_open: bool,
     search_focus: bool,
+    /// In-game live preview inside the skin editor canvas (shows unsaved edits, skin.ini, Create, Mix live).
+    pub live_preview: bool,
+    /// Screen-point rect of the live gameplay canvas inside the skin editor when `live_preview` is active.
+    pub live_viewport: Option<Rect>,
+    /// One-shot transport action triggered from the live preview bar.
+    pub live_action: Option<LiveAction>,
 }
 
 impl Default for SkinEditor {
     fn default() -> Self {
-        SkinEditor { dir: None, packed_from: None, files: vec![], filter: String::new(), folded: Default::default(), current: None, source: None, steps: vec![], result: None, result_display: None, output: edit::Output::default(), page: SkinPage::Elements, add_open: false, slot: Arc::new(std::sync::Mutex::new(None)), running: Arc::new(std::sync::atomic::AtomicBool::new(false)), latest: Arc::new(std::sync::atomic::AtomicU64::new(0)), dims: vec![], gen: 0, busy: false, dirty: false, tex: [None, None], zoom: 0.0, pan: Vec2::ZERO, bg: Bg::Dark, show: Show::After, split: 0.5, keep_aspect: true, bufs: HashMap::new(), undo: vec![], redo: vec![], last_edit: None, thumbs: HashMap::new(), thumb_gen: 0, check_tex: None, backups: vec![], keep_edits: false, boost: false, scale_up_mode: Resample::Crisp, scan_running: false, scan_report: None, ini: Default::default(), creator: Default::default(), creator_tex: None, preset_name: String::new(), presets: vec![], presets_loaded: false, stash: HashMap::new(), copying: None, close_requested: false, open_requested: None, pair_zoom: true, compare_original: false, original: None, last_batch: false, last_mix: false, mix: Default::default(), search: String::new(), search_open: false, search_focus: false }
+        SkinEditor { dir: None, packed_from: None, files: vec![], filter: String::new(), folded: Default::default(), current: None, source: None, steps: vec![], result: None, result_display: None, output: edit::Output::default(), page: SkinPage::Elements, add_open: false, slot: Arc::new(std::sync::Mutex::new(None)), running: Arc::new(std::sync::atomic::AtomicBool::new(false)), latest: Arc::new(std::sync::atomic::AtomicU64::new(0)), dims: vec![], gen: 0, busy: false, dirty: false, tex: [None, None], zoom: 0.0, pan: Vec2::ZERO, bg: Bg::Dark, show: Show::After, split: 0.5, keep_aspect: true, bufs: HashMap::new(), undo: vec![], redo: vec![], last_edit: None, thumbs: HashMap::new(), thumb_gen: 0, check_tex: None, backups: vec![], keep_edits: false, boost: false, scale_up_mode: Resample::Crisp, scan_running: false, scan_report: None, ini: Default::default(), creator: Default::default(), creator_tex: None, preset_name: String::new(), presets: vec![], presets_loaded: false, stash: HashMap::new(), copying: None, close_requested: false, open_requested: None, pair_zoom: true, compare_original: false, original: None, last_batch: false, last_mix: false, mix: Default::default(), sounds: Default::default(), search: String::new(), search_open: false, search_focus: false, live_preview: false, live_viewport: None, live_action: None }
     }
 }
 
 /// What a list of edits makes of a picture, and the size after each edit.
 #[cfg(test)]
 pub fn compute(source: &Img, ops: &[Op]) -> (Img, Vec<(usize, usize)>) {
+    let src = Arc::new(source.clone());
     let steps: Vec<Step> = ops.iter().cloned().map(Step::new).collect();
-    compute_until(source, &steps, &|| false).unwrap_or_else(|| (source.clone(), vec![]))
+    compute_until(&src, &steps, &|| false).unwrap_or_else(|| (source.clone(), vec![]))
 }
 
+/// Bounded LRU of intermediate edit-stack results so tweaking a late edit (e.g. Opacity/Tint after Deband) skips rerunning earlier
+/// heavy filters. Capped at 150 MB so long stacks on large backgrounds never bloat RAM on low-end machines.
+struct PrefixCache {
+    src_key: (usize, usize, usize),
+    entries: Vec<(Vec<u8>, Arc<Img>, usize)>,
+    bytes: usize,
+}
+
+const PREFIX_BUDGET: usize = 150 * 1024 * 1024;
+
+static PREFIX_CACHE: std::sync::LazyLock<std::sync::Mutex<PrefixCache>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(PrefixCache { src_key: (0, 0, 0), entries: Vec::new(), bytes: 0 })
+});
+
 /// The same, but given up (`None`) between two edits as soon as `stale` says that a newer list of edits is waiting.
-fn compute_until(source: &Img, steps: &[Step], stale: &dyn Fn() -> bool) -> Option<(Img, Vec<(usize, usize)>)> {
-    let mut cur = source.clone();
-    let mut dims = Vec::with_capacity(steps.len());
+fn compute_until(source: &Arc<Img>, steps: &[Step], stale: &dyn Fn() -> bool) -> Option<(Img, Vec<(usize, usize)>)> {
+    let src_key = (Arc::as_ptr(source) as usize, source.w, source.h);
+    let mut sigs: Vec<Vec<u8>> = Vec::with_capacity(steps.len());
+    let mut acc = Vec::new();
     for step in steps {
+        if step.on {
+            if let Ok(b) = serde_json::to_vec(&step.op) {
+                acc.extend_from_slice(&b);
+            }
+            acc.push(0xff);
+        }
+        sigs.push(acc.clone());
+    }
+    // Find the deepest step whose cumulative active-op signature is already cached for this exact source image.
+    let mut start_idx = 0usize;
+    let mut cur: Option<Img> = None;
+    let mut dims = Vec::with_capacity(steps.len());
+    {
+        let mut cache = PREFIX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.src_key != src_key {
+            cache.src_key = src_key;
+            cache.entries.clear();
+            cache.bytes = 0;
+        }
+        for i in (0..steps.len()).rev() {
+            if let Some((_, im, _)) = cache.entries.iter().find(|(k, _, _)| *k == sigs[i]) {
+                cur = Some((**im).clone());
+                start_idx = i + 1;
+                break;
+            }
+        }
+        // Recover intermediate dims for cached prefix steps (falling back to source size if any earlier step was evicted).
+        for sig in sigs.iter().take(start_idx) {
+            let d = cache.entries.iter().find(|(k, _, _)| k == sig).map(|(_, im, _)| (im.w, im.h)).unwrap_or((source.w, source.h));
+            dims.push(d);
+        }
+    }
+    let mut cur = cur.unwrap_or_else(|| (**source).clone());
+    for i in start_idx..steps.len() {
         if stale() {
             return None;
         }
-        if step.on {
-            cur = edit::apply(&cur, &step.op);
+        if steps[i].on {
+            cur = edit::apply(&cur, &steps[i].op);
+            // Cache intermediate outputs (skip the final step when there's only 1 step, since nothing follows it).
+            let bytes = cur.px.len() * std::mem::size_of::<[f32; 4]>();
+            if steps.len() > 1 && bytes <= PREFIX_BUDGET / 2 {
+                let mut cache = PREFIX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.src_key == src_key && !cache.entries.iter().any(|(k, _, _)| *k == sigs[i]) {
+                    while cache.bytes + bytes > PREFIX_BUDGET && !cache.entries.is_empty() {
+                        let (_, _, b) = cache.entries.remove(0);
+                        cache.bytes = cache.bytes.saturating_sub(b);
+                    }
+                    cache.bytes += bytes;
+                    cache.entries.push((sigs[i].clone(), Arc::new(cur.clone()), bytes));
+                }
+            }
         }
         dims.push((cur.w, cur.h));
     }
@@ -283,6 +361,7 @@ impl SkinEditor {
         self.copying = filling.map(Arc::new);
         self.ini = crate::skin_ini::SkinIniDoc::load_from_dir(&dir);
         self.creator.select_kind(self.creator.doc.kind, Some(&dir));
+        self.sounds = crate::skin_sounds::SoundsState::default();
         self.scan_report = None;
         self.dir = Some(dir);
         self.packed_from = packed;
@@ -340,15 +419,101 @@ impl SkinEditor {
         (n, bytes)
     }
 
-    /// Whether pictures other than the open one have edits not saved yet.
-    pub fn has_stash(&self) -> bool {
-        !self.stash.is_empty()
+
+    pub fn focus_search(&mut self) {
+        self.search_focus = true;
+    }
+    /// Total count of unsaved items across pictures (open + stashed), skin.ini, Create, and Sounds.
+    pub fn unsaved_count(&self) -> usize {
+        (self.dirty as usize) + self.stash.len() + (self.ini.dirty as usize) + (self.creator.dirty as usize) + self.sounds.unsaved_count()
     }
 
     /// The pictures with edits not saved yet: the open one and those stashed.
     pub fn unsaved_pictures(&self) -> Vec<PathBuf> {
         let open = self.current.clone().filter(|_| self.dirty);
         open.into_iter().chain(self.stash.keys().cloned()).collect()
+    }
+
+    /// Save every unsaved item in the skin editor (open picture, stashed pictures, skin.ini, Create element, and Sounds).
+    pub fn save_all(&mut self, h: &mut Host) -> Result<usize, String> {
+        let mut saved = 0usize;
+        let mut modified = Vec::new();
+        if self.dirty && self.current.is_some() {
+            let p = self.save()?;
+            saved += 1;
+            modified.push(p.clone());
+            if h.cfg.save_1x && files::one_x_of(&p).is_some() {
+                if let Some(im) = self.result.clone().or_else(|| self.source.clone()) {
+                    if let Ok(one) = files::write_1x(&p, &im, self.output) {
+                        modified.push(one);
+                    }
+                }
+            }
+        }
+        let stashed: Vec<_> = std::mem::take(&mut self.stash).into_iter().collect();
+        for (p, (steps, _, _, cached)) in stashed {
+            let img = if let Some(im) = cached {
+                im
+            } else {
+                let src = Arc::new(files::load_picture(&p)?);
+                let (im, _) = compute_until(&src, &steps, &|| false).unwrap_or_else(|| ((*src).clone(), vec![]));
+                Arc::new(im)
+            };
+            let _ = files::back_up_once(&p);
+            files::save_picture(&p, &img, self.output)?;
+            saved += 1;
+            modified.push(p.clone());
+            if h.cfg.save_1x && files::one_x_of(&p).is_some() {
+                if let Ok(one) = files::write_1x(&p, &img, self.output) {
+                    modified.push(one);
+                }
+            }
+        }
+        if let Some(dir) = self.dir.clone() {
+            if self.ini.dirty {
+                self.ini.save_to_dir(&dir)?;
+                saved += 1;
+            }
+            if self.creator.dirty {
+                let (p2, p1) = self.creator.save_to_skin(&dir, self.output)?;
+                modified.push(p2);
+                modified.push(p1);
+                saved += 1;
+            }
+            if self.sounds.has_unsaved() {
+                saved += self.sounds.save_all(&dir, h.ctx)?;
+            }
+        }
+        if saved > 0 {
+            let tx = h.tx.clone();
+            if !modified.is_empty() {
+                self.after_disk_mutation(&modified, None, &tx);
+            } else {
+                self.refresh_backups();
+            }
+            h.skin_changed();
+        }
+        Ok(saved)
+    }
+
+    /// Restore every original file from `.skin-studio-backup` back into the skin folder.
+    pub fn restore_all_backups(&mut self, h: &mut Host) {
+        let Some(dir) = self.dir.clone() else { return };
+        let backups = self.backups.clone();
+        let mut n = 0usize;
+        let mut restored = Vec::new();
+        for (_, bp, dest) in &backups {
+            if std::fs::copy(bp, dest).is_ok() {
+                n += 1;
+                self.stash.remove(dest);
+                restored.push(dest.clone());
+            }
+        }
+        let tx = h.tx.clone();
+        self.ini = crate::skin_ini::SkinIniDoc::load_from_dir(&dir);
+        self.after_disk_mutation(&restored, None, &tx);
+        h.skin_changed();
+        *h.status = format!("Restored {n} original files from backup");
     }
 
     /// Close the skin (or the picture opened on its own): the editor is back to "No skin open".
@@ -359,6 +524,7 @@ impl SkinEditor {
         self.files.clear();
         self.ini = crate::skin_ini::SkinIniDoc::defaults();
         self.creator.select_kind(self.creator.doc.kind, None);
+        self.sounds = crate::skin_sounds::SoundsState::default();
         self.scan_report = None;
         self.filter.clear();
         self.folded.clear();
@@ -366,23 +532,94 @@ impl SkinEditor {
         self.stash.clear();
         self.clear_picture();
         self.backups.clear();
+        self.live_preview = false;
         // thumbnails still on their way are of the skin that was closed
         self.thumb_gen += 1;
         THUMB_GEN.store(self.thumb_gen, std::sync::atomic::Ordering::Relaxed);
         self.thumbs.clear();
     }
-
     /// The first original of the open picture, from `.skin-studio-backup` (`None` when it has none: it was never saved over). Read
     /// once per picture; `refresh_backups` forgets it, as a save may have just made it.
     fn original_picture(&mut self) -> Option<Arc<Img>> {
         let cur = self.current.clone()?;
         if self.original.as_ref().is_none_or(|(p, _)| *p != cur) {
             let kept = cur.parent()?.join(".skin-studio-backup").join(cur.file_name()?);
-            self.original = Some((cur, edit::load_png(&kept).ok().map(Arc::new)));
+            self.original = Some((cur, files::load_picture(&kept).ok().map(Arc::new)));
         }
         self.original.as_ref().and_then(|(_, im)| im.clone())
     }
 
+    /// Cheap fingerprint of all live unsaved state (current picture edits, skin.ini, Create element) so the live
+    /// gameplay overlay only rebuilds when something actually changed.
+    pub fn live_overlay_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.dir.hash(&mut h);
+        if self.dirty {
+            self.current.hash(&mut h);
+            self.gen.hash(&mut h);
+            self.result.as_ref().map(|r| (r.w, r.h, Arc::as_ptr(r) as usize)).hash(&mut h);
+        }
+        self.stash.len().hash(&mut h);
+        for (p, (_, _, _, img)) in &self.stash {
+            p.hash(&mut h);
+            img.as_ref().map(|r| (r.w, r.h, Arc::as_ptr(r) as usize)).hash(&mut h);
+        }
+        self.ini.dirty.hash(&mut h);
+        if self.ini.dirty {
+            self.ini.serialize().hash(&mut h);
+        }
+        (self.page == SkinPage::Create).hash(&mut h);
+        if self.page == SkinPage::Create {
+            self.creator.doc.kind.file_stem().hash(&mut h);
+            self.creator.rendered_gen.hash(&mut h);
+        }
+        h.finish().max(1)
+    }
+
+    /// Build an in-memory `SkinOverlay` reflecting unsaved Edits (active + stashed), unsaved `skin.ini`, and the active `Create` element.
+    pub fn build_live_overlay(&self, rev: u64) -> Option<Arc<game::skin::SkinOverlay>> {
+        let dir = self.dir.as_ref()?;
+        let mut ov = game::skin::SkinOverlay { images: HashMap::new(), ini: None, rev };
+        let to_premult = |img: &Img| -> (Vec<u8>, u32, u32) {
+            let mut px = Vec::with_capacity(img.w * img.h * 4);
+            for p in &img.px {
+                px.push((p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                px.push((p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                px.push((p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                px.push((p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            (px, img.w as u32, img.h as u32)
+        };
+        for (p, (_, _, _, cached)) in &self.stash {
+            if let (Ok(rel), Some(img)) = (p.strip_prefix(dir), cached) {
+                let key = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                ov.images.insert(key, to_premult(img));
+            }
+        }
+        if self.dirty {
+            if let (Some(cur), Some(img)) = (&self.current, &self.result) {
+                if let Ok(rel) = cur.strip_prefix(dir) {
+                    let key = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                    ov.images.insert(key, to_premult(img));
+                }
+            }
+        }
+        if self.ini.dirty {
+            ov.ini = Some(self.ini.serialize());
+        }
+        if self.page == SkinPage::Create {
+            if let Some(img) = &self.creator.rendered {
+                let stem = self.creator.doc.kind.file_stem().to_lowercase();
+                ov.images.insert(format!("{stem}@2x.png"), to_premult(img));
+            }
+        }
+        if ov.images.is_empty() && ov.ini.is_none() {
+            None
+        } else {
+            Some(Arc::new(ov))
+        }
+    }
     pub fn refresh_backups(&mut self) {
         self.backups.clear();
         self.original = None;
@@ -471,7 +708,7 @@ impl SkinEditor {
         }
     }
 
-    fn save_presets(&self) {
+    pub fn save_presets(&self) {
         if cfg!(test) {
             return;
         }
@@ -490,14 +727,14 @@ impl SkinEditor {
             return Ok(());
         }
         self.copy_now(path)?;
-        let img = edit::load_png(path)?;
+        let img = files::load_picture(path)?;
         let carried = if self.keep_edits { self.steps.clone() } else { vec![] };
         // the picture open until now and its width, to keep the view of a 1x / @2x pair
         let prev_pic = self.current.clone().zip(self.source.as_ref().map(|s| s.w));
         // Stash outgoing picture's unsaved edits only when dirty (saved edits are already baked into disk).
         if let Some(prev) = self.current.clone() {
             if self.dirty {
-                self.stash.insert(prev, (self.steps.clone(), self.undo.clone(), self.redo.clone()));
+                self.stash.insert(prev, (self.steps.clone(), self.undo.clone(), self.redo.clone(), self.result.clone()));
             } else {
                 self.stash.remove(&prev);
             }
@@ -515,7 +752,7 @@ impl SkinEditor {
         self.source = Some(Arc::new(img));
         self.last_edit = None;
         self.dims.clear();
-        if let Some((steps, undo, redo)) = self.stash.remove(path) {
+        if let Some((steps, undo, redo, _)) = self.stash.remove(path) {
             self.steps = steps;
             self.undo = undo;
             self.redo = redo;
@@ -610,7 +847,7 @@ impl SkinEditor {
                             if !picture {
                                 continue;
                             }
-                            if let Ok(img) = edit::load_png(p) {
+                            if let Ok(img) = files::load_picture(p) {
                                 let (size, rgba) = thumbnail(&img, 48);
                                 if tx.send(Msg::SkinThumb(gen, p.clone(), (img.w as u32, img.h as u32), size, rgba)).is_err() {
                                     return;
@@ -754,7 +991,7 @@ impl SkinEditor {
 
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
         let img = self.result.clone().or_else(|| self.source.clone()).ok_or("There is no picture open")?;
-        edit::save_png_with(path, &img, self.output)?;
+        files::save_picture(path, &img, self.output)?;
         self.dirty = false;
         if self.dir.as_deref().is_some_and(|d| path.parent() == Some(d)) {
             self.files = list_pngs(self.dir.as_deref().unwrap_or(path));
@@ -765,30 +1002,51 @@ impl SkinEditor {
     /// Pack a skin folder into an .osk (its hidden files and folders, the backups among them, stay out). It can run on a worker.
     pub fn pack_osk(dir: &Path, dest: &Path) -> Result<usize, String> {
         use std::io::Write;
-        let f = std::fs::File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        let mut zip = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let mut count = 0;
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name.ends_with(".part") {
-                    continue; // the backup folder and other hidden things stay out, and a file being written (see `Filling::put`)
-                }
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
-                    let rel = p.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-                    zip.start_file(rel, opts).map_err(|e| e.to_string())?;
-                    zip.write_all(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                    count += 1;
+        // Write to a sibling `.part` file and rename so a failed or interrupted export never leaves a corrupt .osk.
+        let part = game::realm::partial_name(dest);
+        let res = (|| -> Result<usize, String> {
+            let f = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", dest.display()))?;
+            let mut zip = zip::ZipWriter::new(f);
+            let deflated = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let mut count = 0;
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || name.ends_with(".part") {
+                        continue; // the backup folder and other hidden things stay out, and a file being written (see `Filling::put`)
+                    }
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let rel = p.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+                        // PNG, JPEG, OGG and MP3 are already compressed: storing them skips useless CPU work with nearly identical .osk size.
+                        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                        let opts = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "ogg" | "mp3") { stored } else { deflated };
+                        zip.start_file(rel, opts).map_err(|e| e.to_string())?;
+                        zip.write_all(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                        count += 1;
+                    }
                 }
             }
+            zip.finish().map_err(|e| e.to_string())?;
+            Ok(count)
+        })();
+        match res {
+            Ok(n) => {
+                std::fs::rename(&part, dest).map_err(|e| {
+                    let _ = std::fs::remove_file(&part);
+                    format!("{}: {e}", dest.display())
+                })?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                Err(e)
+            }
         }
-        zip.finish().map_err(|e| e.to_string())?;
-        Ok(count)
     }
 
     /// A texture for the picture: shrunk first when it is larger than a graphics card takes.

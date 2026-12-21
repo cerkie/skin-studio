@@ -14,6 +14,7 @@ mod motion;
 mod skin_editor;
 mod skin_ini;
 mod skin_mix;
+mod skin_sounds;
 mod paths;
 mod state;
 mod studio;

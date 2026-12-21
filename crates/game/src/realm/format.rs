@@ -60,13 +60,19 @@ impl Realm {
         (0..h.size).map(|i| self.at(r, &h, i, false)).collect()
     }
 
+    /// The values of a float column leaf (four bytes each, little-endian).
+    pub(super) fn floats(&self, r: usize) -> R<Vec<f32>> {
+        let h = self.hdr(r)?;
+        let b = self.d.get(r + 8..r + 8 + h.size * 4).ok_or("short floats")?;
+        Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+
     /// The values of a double column leaf (eight bytes each, little-endian).
     pub(super) fn doubles(&self, r: usize) -> R<Vec<f64>> {
         let h = self.hdr(r)?;
         let b = self.d.get(r + 8..r + 8 + h.size * 8).ok_or("short doubles")?;
         Ok(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
     }
-
     /// The values of a timestamp column leaf, as Unix seconds: an array of the seconds (whose first entry is the value that
     /// stands for null) and one of the nanoseconds.
     pub(super) fn timestamps(&self, r: usize) -> R<Vec<Option<i64>>> {

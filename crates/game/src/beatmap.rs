@@ -445,6 +445,11 @@ impl Beatmap {
         self.file(&self.audio)
     }
 
+    /// Where the map's background image is, when the .osu declares one.
+    pub fn background_path(&self) -> Option<PathBuf> {
+        self.background.as_deref().filter(|s| !s.is_empty()).map(|s| self.file(s))
+    }
+
     /// The files at the top of the map's folder, as (file name, where it is).
     pub fn top_files(&self) -> Vec<(String, PathBuf)> {
         match &self.files {

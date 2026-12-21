@@ -98,6 +98,18 @@ fn maps_of(rl: &Realm, sets: &[LazerSet], set_of: &HashMap<i64, usize>) -> R<Vec
             user_offsets.extend(keys.into_iter().zip(off.into_iter().map(|v| if v.is_finite() { v as f32 } else { 0.0 })));
         }
     }
+    let mut diffs: HashMap<i64, (f32, f32)> = HashMap::new();
+    if let Ok(dt) = rl.table("BeatmapDifficulty") {
+        for (a, keys) in rl.rows(&dt)? {
+            let ar = dt.col(&a, "ApproachRate").and_then(|c| rl.floats(c)).unwrap_or_default();
+            let cs = dt.col(&a, "CircleSize").and_then(|c| rl.floats(c)).unwrap_or_default();
+            for (i, k) in keys.into_iter().enumerate() {
+                let a_v = ar.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                let c_v = cs.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                diffs.insert(k, (a_v, c_v));
+            }
+        }
+    }
     let map_t = rl.table("Beatmap")?;
     let mut maps = Vec::new();
     for (a, keys) in rl.rows(&map_t)? {
@@ -112,6 +124,7 @@ fn maps_of(rl: &Realm, sets: &[LazerSet], set_of: &HashMap<i64, usize>) -> R<Vec
         let length = rl.doubles(map_t.col(&a, "Length")?)?;
         let played = rl.timestamps(map_t.col(&a, "LastPlayed")?)?;
         let settings = map_t.col(&a, "UserSettings").and_then(|c| rl.arr(c)).unwrap_or_default();
+        let diff_links = map_t.col(&a, "Difficulty").and_then(|c| rl.arr(c)).unwrap_or_default();
         for i in 0..keys.len() {
             if hidden.get(i).copied().unwrap_or(0) != 0 || ruleset.get(&(rs[i] - 1)).map(|s| s.as_str()) != Some("osu") {
                 continue;
@@ -124,6 +137,7 @@ fn maps_of(rl: &Realm, sets: &[LazerSet], set_of: &HashMap<i64, usize>) -> R<Vec
             let s = stars.get(i).copied().unwrap_or(0.0);
             let (date_added, date_ranked, date_submitted, online_offset) = dates.get(&si).copied().unwrap_or_default();
             let user_offset = settings.get(i).filter(|l| **l > 0).and_then(|l| user_offsets.get(&(l - 1))).copied().unwrap_or(0.0);
+            let (ar, cs) = diff_links.get(i).filter(|l| **l > 0).and_then(|l| diffs.get(&(l - 1))).copied().unwrap_or((0.0, 0.0));
             let finite = |v: Option<&f64>| v.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
             maps.push(LazerMap {
                 set: si,
@@ -143,6 +157,8 @@ fn maps_of(rl: &Realm, sets: &[LazerSet], set_of: &HashMap<i64, usize>) -> R<Vec
                 date_submitted,
                 online_offset,
                 user_offset,
+                ar,
+                cs,
             });
         }
     }

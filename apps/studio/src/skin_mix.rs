@@ -1,4 +1,4 @@
-//! The skin mixer, the skin editor's Mix page: parts of another skin (the pictures of an element, a number font, the hit sounds, the
+//! The skin mixer, the skin editor's Mix page: parts of another skin (the pictures of an element, a number font, the hitsounds, the
 //! skin.ini settings that belong with them) brought into the open skin, or made into a new skin of their own.
 //!
 //! A part brought in replaces the open skin's part as a whole: the open skin's files of it (every frame, 1x and @2x) are taken out
@@ -29,7 +29,7 @@ pub enum What {
     HitFont,
     /// The score and combo numbers (`ScorePrefix`, `ComboPrefix` and their overlaps).
     ScoreFont,
-    /// The hit sounds (`normal-hitclap.wav`, ...) and `LayeredHitSounds`.
+    /// The hitsounds (`normal-hitclap.wav`, ...) and `LayeredHitSounds`.
     Sounds,
     /// skin.ini settings only: the combo colors, the slider body colors, the spinner settings.
     ComboColors,
@@ -50,7 +50,7 @@ pub static PARTS: LazyLock<Vec<Part>> = LazyLock::new(|| {
     v.push(Part { label: "Score and combo numbers", group: "Numbers", what: What::ScoreFont });
     v.push(Part { label: "Slider colors", group: "Sliders", what: What::SliderColors });
     v.push(Part { label: "Spinner settings", group: "Spinner", what: What::SpinnerSettings });
-    v.push(Part { label: "Hit sounds", group: "Sounds", what: What::Sounds });
+    v.push(Part { label: "Hitsounds", group: "Sounds", what: What::Sounds });
     v.push(Part { label: "Combo colors", group: "Colors", what: What::ComboColors });
     v
 });
@@ -68,7 +68,7 @@ fn groups() -> Vec<&'static str> {
 
 const SOUND_EXT: [&str; 3] = ["wav", "ogg", "mp3"];
 
-/// Whether a file stem (lower case) is one of the hit sounds a skin can have.
+/// Whether a file stem (lower case) is one of the hitsounds a skin can have.
 fn is_hit_sound(stem: &str) -> bool {
     const KINDS: [&str; 7] = ["hitnormal", "hitwhistle", "hitfinish", "hitclap", "slidertick", "sliderslide", "sliderwhistle"];
     if ["spinnerspin", "spinnerbonus", "combobreak"].contains(&stem) {
@@ -743,8 +743,8 @@ fn part_row(ui: &mut Ui, m: &MixState, i: usize) -> bool {
         What::HitFont | What::ScoreFont if n == 0 => "The other skin has none of its own: osu!'s default numbers.".into(),
         What::HitFont => "The numbers on the hit circles, with HitCirclePrefix and HitCircleOverlap.".into(),
         What::ScoreFont => "The numbers of the score and the combo, with their prefixes and overlaps.".into(),
-        What::Sounds if n == 0 => "The other skin has no hit sounds of its own: osu!'s default ones.".into(),
-        What::Sounds => format!("{n} hit sound files, and LayeredHitSounds."),
+        What::Sounds if n == 0 => "The other skin has no hitsounds of its own: osu!'s default ones.".into(),
+        What::Sounds => format!("{n} hitsound files, and LayeredHitSounds."),
         What::ComboColors => "The combo colors in skin.ini.".into(),
         What::SliderColors => "SliderBorder and SliderTrackOverride in skin.ini.".into(),
         What::SpinnerSettings => "SpinnerFrequencyModulate, SpinnerNoBlink, SpinnerFadePlayfield and SpinnerBackground in skin.ini.".into(),
@@ -797,7 +797,7 @@ fn draw_box(ui: &Ui, side: Option<&Side>, i: usize, b: Rect) {
                 p.image(t.id(), Rect::from_center_size(b.center(), size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             Some(None) => {
-                p.text(b.center(), Align2::CENTER_CENTER, "blank", FontId::new(9.5, FontFamily::Proportional), LIGHT3);
+                p.text(b.center(), Align2::CENTER_CENTER, "blank", FontId::new(12.0, FontFamily::Proportional), LIGHT3);
             }
             None if side.survey.counts[i] == 0 => dash(),
             None => {}
@@ -939,7 +939,7 @@ mod tests {
         }
         let a_ini = "[General]\r\nName: A\r\n// keep this\r\nSomethingElse: 7\r\n\r\n[Fonts]\r\nHitCirclePrefix: nums/n\r\n";
         std::fs::write(a.join("skin.ini"), a_ini).unwrap();
-        // the other skin: a still overlay, numbers at the default prefix, a hit sound, no cursor
+        // the other skin: a still overlay, numbers at the default prefix, a hitsound, no cursor
         for f in ["hitcircleoverlay@2x.png", "default-0.png", "default-1.png"] {
             png(&b.join(f));
         }

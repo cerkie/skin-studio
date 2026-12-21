@@ -1,4 +1,4 @@
-//! Hit sounds for an autoplayed map, resolved the way lazer does: hitSample sets/index/volume/filename on each
+//! Hitsounds for an autoplayed map, resolved the way lazer does: hitSample sets/index/volume/filename on each
 //! object (and per slider edge), falling back to the timing point's sample set, index and volume, then to the
 //! beatmap default set. Sliders also loop `sliderslide` / `sliderwhistle`; spinners loop `spinnerspin` and play
 //! `spinnerbonus`.
@@ -7,7 +7,7 @@ use crate::spinner::SpinnerInfo;
 
 #[derive(Clone, Debug)]
 pub enum Sound {
-    /// A normal hit (circle, slider edge, spinner end): hit sound flags decide the additions.
+    /// A normal hit (circle, slider edge, spinner end): hitsound flags decide the additions.
     Hit { bits: u8 },
     SliderTick,
     SpinnerBonus,
@@ -16,6 +16,8 @@ pub enum Sound {
 #[derive(Clone, Debug)]
 pub struct HitEvent {
     pub time: f32,
+    /// Playfield x coordinate (0..512), used for positional stereo panning.
+    pub x: f32,
     pub sound: Sound,
     /// 1 normal, 2 soft, 3 drum.
     pub normal: u8,
@@ -23,7 +25,7 @@ pub struct HitEvent {
     pub index: u8,
     /// 0..1
     pub volume: f32,
-    /// Custom sample file from the hitSample field (replaces the normal hit sound).
+    /// Custom sample file from the hitSample field (replaces the normal hitsound).
     pub file: Option<String>,
 }
 
@@ -81,21 +83,25 @@ pub fn events(map: &Beatmap) -> Vec<HitEvent> {
         match &o.kind {
             Kind::Circle => {
                 let r = resolve(map, o.time, &o.sample, None);
-                ev.push(HitEvent { time: o.time, sound: Sound::Hit { bits: o.hit_sound }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: (!o.sample.file.is_empty()).then(|| o.sample.file.clone()) });
+                ev.push(HitEvent { time: o.time, x: o.pos[0], sound: Sound::Hit { bits: o.hit_sound }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: (!o.sample.file.is_empty()).then(|| o.sample.file.clone()) });
             }
             Kind::Slider(s) => {
+                let end_x = o.end_pos()[0];
                 for i in 0..=s.slides {
                     let t = o.time + i as f32 * s.span_duration;
+                    let x = if i % 2 == 0 { o.pos[0] } else { end_x };
                     // the head uses the object's own sample point, later edges the timing point at that moment
                     let r = resolve(map, if i == 0 { o.time } else { t }, &o.sample, s.edge_sets.get(i as usize).copied());
                     let bits = s.edge_sounds.get(i as usize).copied().unwrap_or(o.hit_sound);
-                    ev.push(HitEvent { time: t, sound: Sound::Hit { bits }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: None });
+                    ev.push(HitEvent { time: t, x, sound: Sound::Hit { bits }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: None });
                 }
                 let r = resolve(map, o.time, &o.sample, None);
                 for span in 0..s.slides {
                     for &tick in &s.ticks {
                         let t = o.time + (span as f32 + tick) * s.span_duration;
-                        ev.push(HitEvent { time: t, sound: Sound::SliderTick, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: None });
+                        let f = if span % 2 == 1 { 1.0 - tick } else { tick };
+                        let x = s.path.at(f * s.length).0[0];
+                        ev.push(HitEvent { time: t, x, sound: Sound::SliderTick, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: None });
                     }
                 }
             }
@@ -103,11 +109,11 @@ pub fn events(map: &Beatmap) -> Vec<HitEvent> {
                 let sp = SpinnerInfo::new(map.od, o.time, o.end_time);
                 for i in 0..sp.total_ticks() {
                     if sp.is_bonus(i) {
-                        ev.push(HitEvent { time: sp.tick_time(i), sound: Sound::SpinnerBonus, normal: 1, addition: 1, index: 0, volume: 1.0, file: None });
+                        ev.push(HitEvent { time: sp.tick_time(i), x: 256.0, sound: Sound::SpinnerBonus, normal: 1, addition: 1, index: 0, volume: 1.0, file: None });
                     }
                 }
                 let r = resolve(map, o.end_time, &o.sample, None);
-                ev.push(HitEvent { time: o.end_time, sound: Sound::Hit { bits: o.hit_sound }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: (!o.sample.file.is_empty()).then(|| o.sample.file.clone()) });
+                ev.push(HitEvent { time: o.end_time, x: 256.0, sound: Sound::Hit { bits: o.hit_sound }, normal: r.normal, addition: r.addition, index: r.index, volume: r.volume, file: (!o.sample.file.is_empty()).then(|| o.sample.file.clone()) });
             }
         }
     }

@@ -63,6 +63,7 @@ pub(crate) fn anim_card(ctx: &egui::Context, ui: &mut Ui, st: &mut Studio, origi
     st.anim.last = now;
     if st.anim.playing && !st.anim.scrub {
         st.anim.pos += dt.min(100.0) * st.anim.speed;
+        ctx.request_repaint();
     }
     let loop_ms = if n > 0 { n as f32 * 1000.0 / st.fps.max(1.0) } else { 1.0 };
     st.anim.pos = st.anim.pos.rem_euclid(loop_ms);

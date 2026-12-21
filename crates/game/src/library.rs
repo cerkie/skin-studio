@@ -114,6 +114,8 @@ pub struct StableMap {
     pub folder: String,
     /// osu!standard star rating without mods (0 when osu! has not worked it out).
     pub stars: f32,
+    pub ar: f32,
+    pub cs: f32,
     /// 0 = osu!standard, 1 = taiko, 2 = catch, 3 = mania.
     pub mode: u8,
     /// Worked out from the timing points as lazer does (the beat length that lasts longest).
@@ -247,7 +249,17 @@ pub fn read_osu_db(path: &Path) -> Result<Vec<StableMap>, String> {
         let file = d.string()?;
         d.skip(1 + 2 * 3)?; // ranked status, object counts
         let modified = d.i64()?;
-        d.skip(if floats { 16 } else { 4 })?; // AR, CS, HP, OD
+        let (ar, cs) = if floats {
+            let ar = d.f32()?;
+            let cs = d.f32()?;
+            d.skip(8)?; // HP, OD
+            (ar, cs)
+        } else {
+            let ar = d.u8()? as f32;
+            let cs = d.u8()? as f32;
+            d.skip(2)?; // HP, OD
+            (ar, cs)
+        };
         d.skip(8)?; // slider velocity
         let mut stars = 0.0f32;
         if floats {
@@ -305,6 +317,8 @@ pub fn read_osu_db(path: &Path) -> Result<Vec<StableMap>, String> {
             file,
             folder,
             stars,
+            ar,
+            cs,
             mode,
             bpm: most_common_bpm(&points, last_time),
             length: total,

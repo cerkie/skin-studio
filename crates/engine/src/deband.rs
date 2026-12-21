@@ -371,8 +371,8 @@ const NB8: [(i64, i64); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1
 /// such step as an edge left kinks that the dither showed as rings ("Largest band step" 1 to 3 on a cursor trail); a lone step in a
 /// flat stretch stays an edge. The slope is that of the two steps before and the two after along the same line, the way this one goes.
 #[allow(clippy::too_many_arguments)]
-fn is_wall(lvl: &[i32], ok: &[bool], w: usize, h: usize, i: usize, j: usize, dx: i64, dy: i64, thr: i32) -> bool {
-    let d = lvl[j] - lvl[i];
+fn is_wall(lvl: &[u8], ok: &[bool], w: usize, h: usize, i: usize, j: usize, dx: i64, dy: i64, thr: i32) -> bool {
+    let d = lvl[j] as i32 - lvl[i] as i32;
     if d.abs() <= thr {
         return false;
     }
@@ -384,7 +384,7 @@ fn is_wall(lvl: &[i32], ok: &[bool], w: usize, h: usize, i: usize, j: usize, dx:
     let (mut sum, mut count) = (0i32, 0i32);
     for (a, b) in [(-1, 0), (-2, -1), (1, 2), (2, 3)] {
         if let (Some(a), Some(b)) = (at(a), at(b)) {
-            sum += ((lvl[b] - lvl[a]) * d.signum()).max(0);
+            sum += ((lvl[b] as i32 - lvl[a] as i32) * d.signum()).max(0);
             count += 1;
         }
     }
@@ -394,13 +394,14 @@ fn is_wall(lvl: &[i32], ok: &[bool], w: usize, h: usize, i: usize, j: usize, dx:
 /// The nearest border up (`up`) or down for every pixel of a plateau, in true (Euclidean) distance: the borders are found, then handed
 /// on through the plateau by raster sweeps that pass the border point itself along (as 8SSEDT does), so long and curved bands get the
 /// right distance. A step that `is_wall` is no border.
-fn border_seeds(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, up: bool) -> Vec<Seed> {
+fn border_seeds(lvl: &[u8], ok: &[bool], w: usize, h: usize, thr: i32, up: bool) -> Vec<Seed> {
     let n = w * h;
     let (wi, hi) = (w as i64, h as i64);
     let near = |i: usize, j: usize, dx: i64, dy: i64| {
-        let d = lvl[j] - lvl[i];
+        let d = lvl[j] as i32 - lvl[i] as i32;
         (if up { d > 0 } else { d < 0 }) && !is_wall(lvl, ok, w, h, i, j, dx, dy, thr)
     };
+    // Store squared Euclidean distance in `Seed.d` throughout the raster sweeps, then take a single `sqrt` at the end.
     let mut s: Vec<Seed> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -415,9 +416,9 @@ fn border_seeds(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, up: bool
                     continue;
                 }
                 let j = (ny * wi + nx) as usize;
-                let d = ((dx * dx + dy * dy) as f32).sqrt() * 0.5;
-                if ok[j] && near(i, j, dx, dy) && d < best.d {
-                    best = Seed { d, sx: x as f32 + dx as f32 * 0.5, sy: y as f32 + dy as f32 * 0.5, lvl: lvl[j], across: j as u32 };
+                let d2 = (dx * dx + dy * dy) as f32 * 0.25;
+                if ok[j] && near(i, j, dx, dy) && d2 < best.d {
+                    best = Seed { d: d2, sx: x as f32 + dx as f32 * 0.5, sy: y as f32 + dy as f32 * 0.5, lvl: lvl[j] as i32, across: j as u32 };
                 }
             }
             best
@@ -426,9 +427,11 @@ fn border_seeds(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, up: bool
     let take = |s: &mut [Seed], i: usize, j: usize, x: i64, y: i64| {
         let c = s[j];
         if c.d.is_finite() {
-            let d = ((x as f32 - c.sx).powi(2) + (y as f32 - c.sy).powi(2)).sqrt();
-            if d < s[i].d - 1e-5 {
-                s[i] = Seed { d, ..c };
+            let dx = x as f32 - c.sx;
+            let dy = y as f32 - c.sy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < s[i].d - 1e-5 {
+                s[i] = Seed { d: d2, ..c };
             }
         }
     };
@@ -482,13 +485,18 @@ fn border_seeds(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, up: bool
             }
         }
     }
+    s.par_iter_mut().for_each(|c| {
+        if c.d.is_finite() {
+            c.d = c.d.sqrt();
+        }
+    });
     s
 }
 
 /// Plateaus that have a border on one side only (the top or the bottom of a slope): for each, whether it is closed (every pixel
 /// around it is a border: the middle of a glow) and how far its farthest pixel is from the border. Indexed by a label per pixel.
 #[allow(clippy::too_many_arguments)]
-fn one_sided_plateaus(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, side: &[Seed], other: &[Seed], up: bool) -> (Vec<u32>, Vec<(bool, f32)>) {
+fn one_sided_plateaus(lvl: &[u8], ok: &[bool], w: usize, h: usize, thr: i32, side: &[Seed], other: &[Seed], up: bool) -> (Vec<u32>, Vec<(bool, f32)>) {
     let n = w * h;
     let (wi, hi) = (w as i64, h as i64);
     let mut label = vec![u32::MAX; n];
@@ -520,7 +528,7 @@ fn one_sided_plateaus(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, si
                         stack.push(j);
                     }
                 } else {
-                    let d = lvl[j] - lvl[i];
+                    let d = lvl[j] as i32 - lvl[i] as i32;
                     let border = (if up { d > 0 } else { d < 0 }) && !is_wall(lvl, ok, w, h, i, j, dx, dy, thr);
                     closed &= border;
                 }
@@ -538,7 +546,7 @@ fn one_sided_plateaus(lvl: &[i32], ok: &[bool], w: usize, h: usize, thr: i32, si
 #[allow(clippy::too_many_arguments)]
 fn rebuild_plane(v: &[f32], valid: &[bool], w: usize, h: usize, thr: f32, reach: f32, mode: Mode, passes: usize) -> Vec<f32> {
     let n = w * h;
-    let lvl: Vec<i32> = v.iter().map(|x| x.round().clamp(0.0, 255.0) as i32).collect();
+    let lvl: Vec<u8> = v.iter().map(|x| x.round().clamp(0.0, 255.0) as u8).collect();
     let ok = valid;
     let thr = (thr.round() as i32).max(1);
     let (up, dn) = rayon::join(|| border_seeds(&lvl, ok, w, h, thr, true), || border_seeds(&lvl, ok, w, h, thr, false));

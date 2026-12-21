@@ -148,7 +148,19 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
     if vheld {
         bubble(ui, Pos2::new(vx, vol.top() - 6.0), &format!("{:.0}%", shown * 100.0));
     }
-    let bar = Rect::from_min_max(Pos2::new(sp.right() + 22.0, r.center().y - 14.0), Pos2::new(mute.left() - 22.0, r.center().y + 14.0));
+    let mut bar_right = mute.left() - 22.0;
+    if st.cfg.muted && bar_right - sp.right() > 210.0 {
+        let chip = Rect::from_center_size(Pos2::new(mute.left() - 48.0, r.center().y), Vec2::new(76.0, 24.0));
+        if th::pill(ui, chip, "muted-hint", "Sound off", false, true, "Audio starts muted: click to unmute") {
+            st.cfg.muted = false;
+            if st.cfg.volume <= 0.0 {
+                st.cfg.volume = 0.1;
+            }
+            out.volume = Some(st.effective_volume());
+        }
+        bar_right = chip.left() - 14.0;
+    }
+    let bar = Rect::from_min_max(Pos2::new(sp.right() + 22.0, r.center().y - 14.0), Pos2::new(bar_right, r.center().y + 14.0));
     // (in a very narrow window there is no room for a position bar between the buttons and the volume)
     if bar.width() < 80.0 {
         return;

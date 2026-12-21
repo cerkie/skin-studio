@@ -19,14 +19,19 @@ impl Studio {
                 self.skin_ed.page = crate::skin_editor::SkinPage::Elements;
                 self.status = format!("That folder holds {n} skins: choose one from the Skin list");
             }
-            PickKind::SkinEditSkin => match self.skin_ed.open_skin(&p) {
-                Ok(()) => {
-                    let tx = self.tx.clone();
-                    self.skin_ed.load_thumbs(&tx);
-                    self.status = format!("{} elements", self.skin_ed.files.len());
+            PickKind::SkinEditSkin => {
+                if self.skin_ed.unsaved_count() > 0 {
+                    self.confirm = Some(PendingConfirm::OpenSkin(p));
+                } else {
+                    match self.skin_ed.open_skin(&p) {
+                        Ok(()) => {
+                            let tx = self.tx.clone();
+                            self.skin_ed.load_thumbs(&tx);
+                        }
+                        Err(e) => self.status = e,
+                    }
                 }
-                Err(e) => self.status = e,
-            },
+            }
             PickKind::SkinEditPicture => {
                 let tx = self.tx.clone();
                 if let Err(e) = self.skin_ed.open_picture(&p, Some(&tx)) {
@@ -107,6 +112,7 @@ impl Studio {
                 }
             }
             PickKind::ExportDir => self.export.picked(p),
+            PickKind::Screenshot => self.pending_screenshot = Some(p),
         }
     }
 
@@ -122,12 +128,12 @@ impl Studio {
         for ask in h.asks {
             match ask {
                 Ask::SkinChanged => self.editor_skin_changed(),
-                Ask::ExportSkin => self.export_skin(),
                 Ask::PreviewElement(skin, name) => {
                     self.element_preview = Some((skin, name));
                     self.mode = Mode::Followpoints;
                     self.request_reload(Reload::SameMap);
                 }
+                Ask::Confirm(c) => self.confirm = Some(c),
             }
         }
         r
@@ -148,8 +154,8 @@ pub struct Host<'a> {
 
 enum Ask {
     SkinChanged,
-    ExportSkin,
     PreviewElement(PathBuf, String),
+    Confirm(PendingConfirm),
 }
 
 impl Host<'_> {
@@ -162,13 +168,13 @@ impl Host<'_> {
         self.asks.push(Ask::SkinChanged);
     }
 
-    pub fn export_skin(&mut self) {
-        self.asks.push(Ask::ExportSkin);
-    }
-
     /// Plays `skin`, a copy of the open skin with the element `name` in it, in the gameplay preview.
     pub fn preview_element(&mut self, skin: PathBuf, name: String) {
         self.asks.push(Ask::PreviewElement(skin, name));
+    }
+
+    pub fn confirm(&mut self, c: PendingConfirm) {
+        self.asks.push(Ask::Confirm(c));
     }
 }
 
@@ -190,14 +196,15 @@ fn dialog(kind: PickKind, how: How) -> (&'static str, Filter, Option<&'static st
         (K::CustomImage, _) => ("Choose the image", PNG, None),
         (K::Skin, How::Folder) => ("Choose a skin folder", None, None),
         (K::Skin, _) => ("Choose a skin (.osk or .zip)", SKIN, None),
-        (K::SoundSkin, How::Folder) => ("Skin folder to take hit sounds from", None, None),
-        (K::SoundSkin, _) => ("Skin to take hit sounds from", SKIN, None),
+        (K::SoundSkin, How::Folder) => ("Skin folder to take hitsounds from", None, None),
+        (K::SoundSkin, _) => ("Skin to take hitsounds from", SKIN, None),
         (K::Map, _) => ("Choose a beatmap", Some(("osu! beatmap or archive", &["osu", "osz", "olz"])), None),
         (K::Songs, _) => ("Choose your osu! Songs folder", None, None),
         (K::ExportDir, _) => ("Export followpoint images to", None, None),
         (K::ImportDir, _) => ("Folder with followpoint-N.png files", None, None),
         (K::CreatorImage(_), _) => ("Choose a picture for the layer", PNG, None),
         (K::CreatorFont(_), _) => ("Choose a font", Some(("font", &["ttf", "otf"])), None),
+        (K::Screenshot, _) => ("Save 4K gameplay screenshot", PNG, Some("skin-studio-4k.png")),
     }
 }
 

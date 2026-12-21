@@ -18,8 +18,13 @@ pub struct CreatorState {
     pub doc: ElementDoc,
     pub dirty: bool,
     pub rendered: Option<Arc<Img>>,
+    /// Latest completed image from the background render worker (kept on screen while a new drag tick renders).
+    worker_slot: Arc<std::sync::Mutex<Option<(u64, ElementDoc)>>>,
+    worker_running: Arc<std::sync::atomic::AtomicBool>,
+    worker_out: Arc<std::sync::Mutex<Option<(u64, Arc<Img>)>>>,
     /// Monotonic counter incremented on every doc/template change so GPU texture cache never aliases freed heap addresses.
     pub render_gen: u64,
+    pub rendered_gen: u64,
     pub add_open: bool,
     pub collapsed: HashSet<usize>,
     pub guides: bool,
@@ -38,7 +43,11 @@ impl Default for CreatorState {
             doc,
             dirty: false,
             rendered: None,
+            worker_slot: Arc::new(std::sync::Mutex::new(None)),
+            worker_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker_out: Arc::new(std::sync::Mutex::new(None)),
             render_gen: 1,
+            rendered_gen: 0,
             add_open: false,
             collapsed: HashSet::new(),
             guides: true,
@@ -53,17 +62,56 @@ impl Default for CreatorState {
 }
 
 impl CreatorState {
+    /// Synchronous render for save / send-to-edits / preview-in-game.
     pub fn ensure_rendered(&mut self) -> Arc<Img> {
-        if let Some(img) = &self.rendered {
-            return img.clone();
+        if self.rendered_gen == self.render_gen {
+            if let Some(img) = &self.rendered {
+                return img.clone();
+            }
         }
         let img = Arc::new(self.doc.render());
         self.rendered = Some(img.clone());
+        self.rendered_gen = self.render_gen;
         img
     }
 
+    /// Non-blocking render for the live canvas: coalesces slider drags on a background worker and returns the newest finished image
+    /// (falling back to the previous frame while busy so dragging never hitches the UI thread).
+    pub fn poll_rendered(&mut self, ctx: &egui::Context) -> Option<Arc<Img>> {
+        if let Some((g, img)) = self.worker_out.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if g >= self.rendered_gen {
+                self.rendered = Some(img);
+                self.rendered_gen = g;
+            }
+        }
+        if self.rendered_gen != self.render_gen {
+            use std::sync::atomic::Ordering;
+            *self.worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.render_gen, self.doc.clone()));
+            if !self.worker_running.swap(true, Ordering::SeqCst) {
+                let (slot, running, out, ctx) = (self.worker_slot.clone(), self.worker_running.clone(), self.worker_out.clone(), ctx.clone());
+                std::thread::spawn(move || loop {
+                    let job = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match job {
+                        Some((g, doc)) => {
+                            let img = Arc::new(doc.render());
+                            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, img));
+                            ctx.request_repaint();
+                        }
+                        None => {
+                            running.store(false, Ordering::SeqCst);
+                            if slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() && !running.swap(true, Ordering::SeqCst) {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        self.rendered.clone()
+    }
+
     pub fn invalidate(&mut self) {
-        self.rendered = None;
         self.render_gen = self.render_gen.wrapping_add(1);
     }
 

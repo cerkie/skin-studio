@@ -38,6 +38,64 @@ pub(super) fn scan_page(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
         return;
     }
     th::subsection_header(ui, &format!("Elements ({})", report.flagged.len()));
+    let fixable_count = report.flagged.iter().filter(|item| {
+        (item.pair_2x.is_some() && item.issues.iter().any(|i| matches!(i.kind, engine::scan::IssueKind::PoorDownscale))) || !item.suggested_ops.is_empty()
+    }).count();
+    if fixable_count > 0 && th::button_wide(ui, &format!("Apply suggested fixes to all {fixable_count} flagged"), Kind::Purple, true).on_hover_text("Runs every suggested fix (including clean 1x downscales from @2x) in one undoable batch. Originals are backed up first.").clicked() {
+        let items: Vec<_> = report.flagged.iter().map(|i| (i.path.clone(), i.pair_2x.clone(), i.issues.iter().any(|k| matches!(k.kind, engine::scan::IssueKind::PoorDownscale)), i.suggested_ops.clone())).collect();
+        let (dir_b, output, save_1x, tx) = (ed.dir.clone().unwrap_or_default(), ed.output, h.cfg.save_1x, h.tx.clone());
+        *h.status = format!("Applying suggested fixes to {fixable_count} files...");
+        std::thread::spawn(move || {
+            let mut undo = files::UndoRecord::start(&dir_b, "scan");
+            let mut modified = Vec::new();
+            let mut fixed = 0usize;
+            let mut failed = 0usize;
+            for (path, pair_2x, poor_ds, ops) in items {
+                if poor_ds {
+                    if let Some(p2) = pair_2x {
+                        if let Ok(hi) = files::load_picture(&p2) {
+                            undo.keep(&path);
+                            let _ = files::back_up_once(&path);
+                            let out = edit::resize(&hi, (hi.w / 2).max(1), (hi.h / 2).max(1), Resample::Smooth);
+                            if files::save_picture(&path, &out, output).is_ok() {
+                                fixed += 1;
+                                modified.push(path);
+                            } else {
+                                failed += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if !ops.is_empty() {
+                    if let Ok(img) = files::load_picture(&path) {
+                        let out = edit::apply_all(&img, &ops);
+                        undo.keep(&path);
+                        let _ = files::back_up_once(&path);
+                        if files::save_picture(&path, &out, output).is_ok() {
+                            fixed += 1;
+                            modified.push(path.clone());
+                            if save_1x {
+                                if let Some(d1) = files::one_x_of(&path) {
+                                    undo.keep(&d1);
+                                    if let Ok(d) = files::write_1x(&path, &out, output) {
+                                        modified.push(d);
+                                    }
+                                }
+                            }
+                        } else {
+                            failed += 1;
+                        }
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            undo.finish();
+            let msg = if failed > 0 { format!("Applied fixes to {fixed} files ({failed} failed). Undo is available on the Output page.") } else { format!("Applied suggested fixes to {fixed} files. Undo is available on the Output page.") };
+            let _ = tx.send(Msg::SkinReloadFiles { msg, modified, resolved_downscale: None });
+        });
+    }
     let mut inspect: Option<(PathBuf, Vec<Op>)> = None;
     let mut regen: Option<(PathBuf, PathBuf)> = None;
     for (idx, item) in report.flagged.iter().enumerate() {
@@ -360,24 +418,17 @@ pub(super) fn output_page(ui: &mut Ui, ed: &mut SkinEditor, h: &mut Host) {
     }
     // Backup restore viewer (uses the cached `backups` list, so no filesystem I/O per frame)
     if let Some(dir) = ed.dir.clone() {
+        if ed.last_batch {
+            th::subsection_header(ui, "Last batch / scan fix");
+            if th::button_wide(ui, "Undo the last batch", Kind::Purple, true).on_hover_text("Put back every file changed or created by the last batch, scan fix, or sound trim").clicked() {
+                undo_batch(ed, h, &dir);
+            }
+        }
         let backups = ed.backups.clone();
         if !backups.is_empty() {
             th::subsection_header(ui, &format!("Backups ({})", backups.len()));
-            if th::button_wide(ui, "Restore all original backups", Kind::Dark, true).clicked() {
-                let mut n = 0usize;
-                let mut restored = Vec::new();
-                for (_, bp, dest) in &backups {
-                    if std::fs::copy(bp, dest).is_ok() {
-                        n += 1;
-                        ed.stash.remove(dest);
-                        restored.push(dest.clone());
-                    }
-                }
-                let tx = h.tx.clone();
-                ed.ini = crate::skin_ini::SkinIniDoc::load_from_dir(&dir);
-                ed.after_disk_mutation(&restored, None, &tx);
-                h.skin_changed();
-                *h.status = format!("Restored {n} original files from backup");
+            if th::button_wide(ui, "Restore all original backups...", Kind::Dark, true).on_hover_text("Copy every original backup back over the edited files (asks for confirmation first)").clicked() {
+                h.confirm(crate::studio::PendingConfirm::RestoreAllBackups);
             }
             for (idx, (shown_name, bp, dest)) in backups.iter().enumerate() {
                 let width = ui.available_width() - 22.0;

@@ -108,9 +108,8 @@ impl UndoRecord {
 pub fn ready_folder(path: &Path) -> Result<PathBuf, String> {
     if let Some(dest) = game::realm::skin_copy_dir(path) {
         if let Some(jobs) = crate::paths::skin_copy_plan(path) {
-            for (s, t) in jobs {
-                game::realm::copy_file(&s, &t)?;
-            }
+            use rayon::prelude::*;
+            jobs.par_iter().try_for_each(|(s, t)| game::realm::copy_file(s, t))?;
             game::realm::mark_skin_copied(&dest)?;
         }
         return Ok(dest);
@@ -130,13 +129,53 @@ pub(super) static THUMB_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 /// Every picture of a skin folder (the folder itself and one level of folders below it), by name. Only the folder is read: the sizes
 /// come with the thumbnails (`got_thumb`).
+/// Whether a filename is an editable skin picture (PNG or JPEG).
+pub(super) fn is_picture_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+}
+
+/// Load a PNG (using the fast parallel engine decoder) or JPEG (via `image`, premultiplied RGBA32F).
+pub(super) fn load_picture(path: &Path) -> Result<Img, String> {
+    let is_jpg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if !is_jpg {
+        return edit::load_png(path);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let rgba = image::load_from_memory(&bytes).map_err(|e| format!("{}: {e}", path.display()))?.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    const INV: f32 = 1.0 / 255.0;
+    let px: Vec<[f32; 4]> = rgba.as_raw().as_chunks::<4>().0.iter().map(|c| {
+        let a = c[3] as f32 * INV;
+        [c[0] as f32 * INV * a, c[1] as f32 * INV * a, c[2] as f32 * INV * a, a]
+    }).collect();
+    Ok(Img { w, h, px })
+}
+
+/// Save a PNG (with engine dithering/8-bit rules) or JPEG (quality 92, flattened on black).
+pub(super) fn save_picture(path: &Path, img: &Img, output: edit::Output) -> Result<(), String> {
+    let is_jpg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if !is_jpg {
+        return edit::save_png_with(path, img, output);
+    }
+    let mut rgb = Vec::with_capacity(img.w * img.h * 3);
+    for p in &img.px {
+        rgb.push((p[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        rgb.push((p[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        rgb.push((p[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 92);
+    enc.encode(&rgb, img.w as u32, img.h as u32, image::ExtendedColorType::Rgb8).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub(super) fn list_pngs(dir: &Path) -> Vec<AssetFile> {
     let mut out = vec![];
     let mut visit = |d: &Path, prefix: &str| {
         if let Ok(rd) = std::fs::read_dir(d) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if e.file_type().is_ok_and(|t| t.is_file()) && name.to_lowercase().ends_with(".png") {
+                if e.file_type().is_ok_and(|t| t.is_file()) && is_picture_name(&name) {
                     out.push(AssetFile { name: format!("{prefix}{name}"), size: None, path: e.path() });
                 }
             }
@@ -175,7 +214,7 @@ pub(super) fn planned_pngs<'a>(dir: &Path, dests: impl Iterator<Item = &'a PathB
                 [sub, file] if !sub.starts_with('.') => format!("{sub}/{file}"),
                 _ => return None,
             };
-            name.to_lowercase().ends_with(".png").then(|| AssetFile { name, size: None, path: to.clone() })
+            is_picture_name(&name).then(|| AssetFile { name, size: None, path: to.clone() })
         })
         .collect();
     sort_files(&mut out);

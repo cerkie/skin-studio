@@ -27,6 +27,33 @@ pub(super) fn panel_toggle(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// The compact `?` help button on the right side of the toolbar: opens Guide and Keyboard shortcuts.
+pub(super) fn help_menu(ui: &mut Ui, st: &mut Studio) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Guide and keyboard shortcuts (F1 or ?)");
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let hov = th::ease(ui, resp.id.with("h"), resp.hovered() || open);
+    let bg_a = (8.0 + hov * 16.0) as u8;
+    ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha(bg_a));
+    let stroke_col = th::lerp_c(Color32::from_white_alpha(24), Color32::from_rgba_unmultiplied(HIGHLIGHT1.r(), HIGHLIGHT1.g(), HIGHLIGHT1.b(), 120), hov);
+    ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+    let col = th::lerp_c(LIGHT1, CONTENT1, hov);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, "?", FontId::new(15.0, th::semibold()), col);
+    th::control(ui, &resp, r, 8, th::named(egui::Role::Button, true, "Help: guide and keyboard shortcuts"));
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
+        ui.set_width(236.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if menu_row(ui, "Guide", "", "What is what, and where to start", true) {
+            st.show_guide = !st.show_guide;
+            ui.close();
+        }
+        if menu_row(ui, "Keyboard shortcuts", "F1 / ?", "All keyboard shortcuts", true) {
+            st.show_hotkeys = !st.show_hotkeys;
+            ui.close();
+        }
+    });
+}
+
 /// The welcome card over the gameplay view: what the application makes and the few steps to it, in plain words. It shows on the first
 /// start and from the Guide button.
 pub(super) fn guide(ui: &mut Ui, st: &mut Studio) {
@@ -35,11 +62,11 @@ pub(super) fn guide(ui: &mut Ui, st: &mut Studio) {
         return;
     }
     let steps: [(&str, &str); 3] = [
-        ("Pick an effect", "In Animation, on the left."),
-        ("Fine-tune it", "Timing, Look, and the Motion keyframes below."),
-        ("Export", "The Export button, at the top."),
+        ("Followpoints", "Pick an effect in Animation, tune Timing and Look, refine keyframes in Motion, then Export."),
+        ("Skin editor", "Edit PNGs, trim and master hitsounds, mix parts from other skins, edit skin.ini, or create new elements."),
+        ("Live preview", "Watch your changes on real osu!lazer and osu!stable maps. Press F1 or ? anytime for keyboard shortcuts."),
     ];
-    let w = (screen.width() - 48.0).min(460.0);
+    let w = (screen.width() - 48.0).min(480.0);
     let mut close = false;
     blur_behind(ui.ctx());
     // a modal in the middle of the window: nothing behind it can be clicked; the dimming is the blur's (blur.rs)
@@ -49,7 +76,7 @@ pub(super) fn guide(ui: &mut Ui, st: &mut Studio) {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
             ui.label(th::text("Welcome to Skin Studio", 24.0, CONTENT1).family(th::semibold()));
             ui.add_space(8.0);
-            ui.add(egui::Label::new(th::text("Animate your followpoints and watch them on a real map.", 14.5, CONTENT2)).wrap());
+            ui.add(egui::Label::new(th::text("Edit osu! skins, mix assets, master hitsounds, and animate followpoints with live gameplay preview.", 14.5, CONTENT2)).wrap());
             ui.add_space(16.0);
             for (n, (title, body)) in steps.iter().enumerate() {
                 ui.horizontal_top(|ui| {
@@ -78,11 +105,10 @@ pub(super) fn guide(ui: &mut Ui, st: &mut Studio) {
                 }
             });
             if let Some(w) = tour {
+                st.mode = Mode::Followpoints;
                 crate::tour::start(st, w);
                 close = true;
             }
-            ui.add_space(10.0);
-            ui.add(egui::Label::new(th::text("yes this window exists because i suck at making intuitive ui/ux", 13.0, LIGHT3)).wrap());
         });
     });
     // a click outside closes it, except on the very first start, when it has to be read and closed with its button (or Escape)
@@ -128,7 +154,7 @@ pub(super) fn mode_switch(ui: &mut Ui, st: &mut Studio) {
     ui.painter().line_segment([Pos2::new(ui.cursor().left(), ui.max_rect().center().y - 12.0), Pos2::new(ui.cursor().left(), ui.max_rect().center().y + 12.0)], Stroke::new(1.0, Color32::from_white_alpha(20)));
 }
 
-/// The logo at the left of the toolbar. Pressing it plays the hit sound of the skin that is picked and the logo bounces: it jumps,
+/// The logo at the left of the toolbar. Pressing it plays the hitsound of the skin that is picked and the logo bounces: it jumps,
 /// lands squashed, and settles after a few smaller hops, with a ring of light spreading from it.
 pub(super) fn logo(ui: &mut Ui, st: &mut Studio) {
     // The logo is made for the screen it is on: the 512 pixel picture is averaged down to just above the size it is shown at, so that
@@ -154,28 +180,30 @@ pub(super) fn logo(ui: &mut Ui, st: &mut Studio) {
     }
     let (slot, resp) = ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::click());
     // nothing says that it can be pressed: the cursor stays the ordinary one and the logo does not react to the pointer
-    th::control(ui, &resp, slot, 12, th::named(egui::Role::Button, true, "Play the skin's hit sound"));
+    th::control(ui, &resp, slot, 12, th::named(egui::Role::Button, true, "Play the skin's hitsound"));
     if resp.clicked() {
         st.logo.pressed = Some(std::time::Instant::now());
         let vol = st.effective_volume();
         if vol <= 0.0 {
-            st.status = "The sound is off: turn it on to hear the hit sound".into();
+            st.status = "The sound is off: turn it on to hear the hitsound".into();
         } else {
             match st.skin_hitsound() {
-                // a hit sound is short and dry: a little above the music's own setting, never loud
+                // a hitsound is short and dry: a little above the music's own setting, never loud
                 Some(path) => {
                     st.logo.sfx.play_file(&path, (vol * 2.5).min(0.6));
                 }
-                None => st.status = "This skin has no hit sound of its own".into(),
+                None => st.status = "This skin has no hitsound of its own".into(),
             }
         }
     }
     let since = st.logo.pressed.map(|t| t.elapsed().as_secs_f32());
+    if since.is_some_and(|t| t < 1.45) {
+        ui.ctx().request_repaint();
+    }
     let (mut lift, mut sx, mut sy) = (0.0f32, 1.0f32, 1.0f32);
     let hover = 1.0;
     let calm = th::reduce_motion();
     if let Some(t) = since.filter(|t| *t < 1.4 && !calm) {
-        // hops that get lower and quicker to die out; at every landing the logo is squashed flat for a moment, in the air it is stretched
         let hop = (t * 9.0).sin().abs();
         let decay = (-t * 3.4).exp();
         lift = 15.0 * hop * decay;

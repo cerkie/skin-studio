@@ -11,6 +11,7 @@ struct Globals {
     viewport: [f32; 2],
     sheet: [f32; 2],
     scale: [f32; 4],
+    vp: [f32; 4],
 }
 
 #[repr(C)]
@@ -28,12 +29,26 @@ const SAMPLES: u32 = 4;
 pub struct GameRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    bg_pipe: wgpu::RenderPipeline,
+    bg_blur_pipe: wgpu::RenderPipeline,
+    ui_blit_pipe: wgpu::RenderPipeline,
     sprite_pipe: wgpu::RenderPipeline,
     add_pipe: wgpu::RenderPipeline,
     prepass_pipe: wgpu::RenderPipeline,
     body_pipe: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    ui_bind_group: Option<(u64, wgpu::BindGroup)>,
+    bg_bind_group: Option<wgpu::BindGroup>,
+    bg_tex: Option<wgpu::Texture>,
+    bg_dims: (u32, u32),
+    /// 16-bit float ping-pong textures and bind groups for instant, band-free GPU Gaussian background blur.
+    bg_blur_gpu: Option<BgBlurGpu>,
+    pub bg_dim: f32,
+    pub bg_blur: f32,
+    bg_blur_built: f32,
+    vp: [f32; 4],
     globals: wgpu::Buffer,
+    last_globals: Option<[u8; std::mem::size_of::<Globals>()]>,
     instances: wgpu::Buffer,
     inst_cap: usize,
     slider_insts: wgpu::Buffer,
@@ -43,8 +58,8 @@ pub struct GameRenderer {
     dyn_verts: wgpu::Buffer,
     dyn_cap: usize,
     dyn_scratch: Vec<[f32; 4]>,
-    /// Per slider of the frame: the ranges of `dyn_scratch` to draw.
-    dyn_ranges: Vec<Vec<std::ops::Range<u32>>>,
+    /// Per slider of the frame: the ranges of `dyn_scratch` to draw (at most head and tail: zero heap allocations per frame).
+    dyn_ranges: Vec<[Option<std::ops::Range<u32>>; 2]>,
     /// First vertex of each slider's geometry in `verts`.
     base: Vec<u32>,
     depth: wgpu::TextureView,
@@ -113,9 +128,8 @@ impl GameRenderer {
                 mapped_at_creation: false,
             })
         });
-        let Pipes { sprite_pipe, add_pipe, prepass_pipe, body_pipe, bgl } = pipes(&device, format);
+        let Pipes { bg_pipe, bg_blur_pipe, ui_blit_pipe, sprite_pipe, add_pipe, prepass_pipe, body_pipe, bgl } = pipes(&device, format);
         let bind_group = bind(&device, &bgl, &globals, &view, &sampler);
-
         // all slider meshes in one static buffer
         let mut all: Vec<[f32; 4]> = Vec::new();
         let mut base = Vec::new();
@@ -131,11 +145,14 @@ impl GameRenderer {
             verts.slice(..).get_mapped_range_mut().expect("mapped at creation").slice(..all.len() * 16).copy_from_slice(bytemuck::cast_slice(&all));
         }
         verts.unmap();
-        let dyn_cap = 1 << 16;
-        let inst_cap = 65536;
-        let slider_cap = 256;
+        let mut dyn_cap = 1 << 16;
+        let mut inst_cap = 65536;
+        let mut slider_cap = 256;
         let (dyn_verts, instances, slider_insts, depth, msaa) = match spare {
             Some(s) => {
+                dyn_cap = (s.dyn_verts.size() as usize) / 16;
+                inst_cap = (s.instances.size() as usize) / std::mem::size_of::<Instance>();
+                slider_cap = (s.slider_insts.size() as usize) / std::mem::size_of::<SliderInst>();
                 let (depth, msaa) = if s.size == size { (s.depth, s.msaa) } else { (depth_tex(&device, size), msaa_tex(&device, size, format)) };
                 (s.dyn_verts, s.instances, s.slider_insts, depth, msaa)
             }
@@ -147,7 +164,7 @@ impl GameRenderer {
                 msaa_tex(&device, size, format),
             ),
         };
-        GameRenderer { device, queue, sprite_pipe, add_pipe, prepass_pipe, body_pipe, bind_group, globals, instances, inst_cap, slider_insts, slider_cap, verts, dyn_verts, dyn_cap, dyn_scratch: Vec::new(), dyn_ranges: Vec::new(), base, depth, msaa, format, scratch: Vec::new(), sinst: Vec::new(), sheet_tex: tex, sheet_size: alloc_size, bgl, sampler, size, scale, origin: [0.0, 0.0] }
+        GameRenderer { device, queue, bg_pipe, bg_blur_pipe, ui_blit_pipe, sprite_pipe, add_pipe, prepass_pipe, body_pipe, bind_group, ui_bind_group: None, bg_bind_group: None, bg_tex: None, bg_dims: (0, 0), bg_blur_gpu: None, bg_dim: 1.0, bg_blur: 0.0, bg_blur_built: -1.0, vp: [0.0, 0.0, size.0 as f32, size.1 as f32], globals, last_globals: None, instances, inst_cap, slider_insts, slider_cap, verts, dyn_verts, dyn_cap, dyn_scratch: Vec::new(), dyn_ranges: Vec::new(), base, depth, msaa, format, scratch: Vec::new(), sinst: Vec::new(), sheet_tex: tex, sheet_size: alloc_size, bgl, sampler, size, scale, origin: [0.0, 0.0] }
     }
 
     /// Replace the static slider mesh buffer in-place (e.g. after live CS/AR/HR changes without reloading audio).
@@ -227,10 +244,113 @@ impl GameRenderer {
         &self.queue
     }
 
-    /// Place the 640x480 view inside the target, centerd in the rectangle (x, y, w, h) in pixels, as large as fits.
+    /// Upload or clear the map background image (straight RGBA8) drawn dimmed/blurred behind the playfield.
+    pub fn set_background(&mut self, bg: Option<std::sync::Arc<(Vec<u8>, u32, u32)>>) {
+        let Some(src) = bg.filter(|b| b.1 > 0 && b.2 > 0) else {
+            self.bg_bind_group = None;
+            self.bg_tex = None;
+            self.bg_dims = (0, 0);
+            self.bg_blur_gpu = None;
+            self.bg_blur_built = -1.0;
+            return;
+        };
+        let (w, h) = (src.1, src.2);
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("map background"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            &src.0,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&Default::default());
+        self.bg_bind_group = Some(bind(&self.device, &self.bgl, &self.globals, &view, &self.sampler));
+        self.bg_tex = Some(tex);
+        self.bg_dims = (w, h);
+        self.bg_blur_gpu = None;
+        self.bg_blur_built = -1.0;
+    }
+
+    /// Set background blur amount (0 = sharp, 1 = strong lazer-style GPU Gaussian blur in 16-bit float).
+    pub fn set_bg_blur(&mut self, blur: f32) {
+        self.bg_blur = blur.clamp(0.0, 1.0);
+    }
+
+    /// Lazily create the two `Rgba16Float` ping-pong targets for instant band-free GPU blur.
+    fn ensure_bg_blur_gpu(&mut self) {
+        if self.bg_blur_gpu.is_some() {
+            return;
+        }
+        let Some(src_tex) = &self.bg_tex else { return };
+        let (sw, sh) = self.bg_dims;
+        let scale = (sw.max(sh) as f32 / 1280.0).max(1.0);
+        let bw = ((sw as f32 / scale).round() as u32).max(1);
+        let bh = ((sh as f32 / scale).round() as u32).max(1);
+        let mk_tex = |label| {
+            let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            (t, v)
+        };
+        let mk_buf = |label| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<Globals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let (tex_a, view_a) = mk_tex("bg blur a");
+        let (tex_b, view_b) = mk_tex("bg blur b");
+        let buf_h = mk_buf("bg blur h");
+        let buf_v = mk_buf("bg blur v");
+        let src_view = src_tex.create_view(&Default::default());
+        let bg_h = bind(&self.device, &self.bgl, &buf_h, &src_view, &self.sampler);
+        let bg_v = bind(&self.device, &self.bgl, &buf_v, &view_a, &self.sampler);
+        let draw_bg = bind(&self.device, &self.bgl, &self.globals, &view_b, &self.sampler);
+        self.bg_blur_gpu = Some(BgBlurGpu { _tex_a: tex_a, view_a, _tex_b: tex_b, view_b, size: (bw, bh), buf_h, buf_v, bg_h, bg_v, draw_bg });
+    }
+    /// Place the 640x480 playfield inside the target, centered in `(x, y, w, h)` in pixels.
+    /// The background and scissor fill the entire viewport (no pillarboxes).
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.vp = [x, y, w.max(1.0), h.max(1.0)];
         self.scale = (w / 640.0).min(h / 480.0).max(0.01);
         self.origin = [x + (w - 640.0 * self.scale) / 2.0, y + (h - 480.0 * self.scale) / 2.0];
+    }
+
+    /// HUD anchor bounds `[left, top, right, bottom]` in 640x480 view units: tracks the viewport edges,
+    /// clamped horizontally to a centered 16:9 safe zone when the strip is wider than 16:9 (e.g. with the Motion dock open)
+    /// so HUD elements keep natural osu! proportions without pillarboxing the background.
+    pub fn view_bounds(&self) -> [f32; 4] {
+        let inv = 1.0 / self.scale.max(0.01);
+        let max_w = self.vp[3] * (16.0 / 9.0);
+        let (hx, hw) = if self.vp[2] > max_w {
+            (self.vp[0] + (self.vp[2] - max_w) * 0.5, max_w)
+        } else {
+            (self.vp[0], self.vp[2])
+        };
+        [
+            (hx - self.origin[0]) * inv,
+            (self.vp[1] - self.origin[1]) * inv,
+            (hx + hw - self.origin[0]) * inv,
+            (self.vp[1] + self.vp[3] - self.origin[1]) * inv,
+        ]
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -242,11 +362,53 @@ impl GameRenderer {
         self.msaa = msaa_tex(&self.device, size, self.format);
     }
 
-    /// Draw `frame` into `view`. `geoms` must be the same list the renderer was built with.
+    /// Bind (or clear) a pre-rendered premultiplied-alpha UI layer texture to composite at the end of the single gameplay render pass.
+    pub fn set_ui_overlay(&mut self, view: Option<&wgpu::TextureView>, id: u64) {
+        match view {
+            Some(v) => {
+                if self.ui_bind_group.as_ref().is_none_or(|(k, _)| *k != id) {
+                    let bg = bind(&self.device, &self.bgl, &self.globals, v, &self.sampler);
+                    self.ui_bind_group = Some((id, bg));
+                }
+            }
+            None => self.ui_bind_group = None,
+        }
+    }
+
+    /// Draw `frame` into `view` on its own command encoder (used by standalone/offscreen callers).
     pub fn render(&mut self, view: &wgpu::TextureView, frame: &Frame, geoms: &[Option<SliderGeom>], clear: [f64; 4]) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.render_into(&mut enc, view, frame, geoms, clear);
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Encode `frame` into an existing `CommandEncoder` so gameplay and UI share a single render pass and `queue.submit`.
+    pub fn render_into(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, frame: &Frame, geoms: &[Option<SliderGeom>], clear: [f64; 4]) {
         let ss = self.scale;
-        let g = Globals { viewport: [self.size.0 as f32, self.size.1 as f32], sheet: [self.sheet_size.0 as f32, self.sheet_size.1 as f32], scale: [ss, self.origin[0], self.origin[1], 0.0] };
-        self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        let bg_bright = (1.0 - self.bg_dim).clamp(0.0, 1.0);
+        let g = Globals { viewport: [self.size.0 as f32, self.size.1 as f32], sheet: [self.sheet_size.0 as f32, self.sheet_size.1 as f32], scale: [ss, self.origin[0], self.origin[1], bg_bright], vp: self.vp };
+        let gbytes: [u8; std::mem::size_of::<Globals>()] = *bytemuck::cast_ref(&g);
+        if self.last_globals != Some(gbytes) {
+            self.queue.write_buffer(&self.globals, 0, &gbytes);
+            self.last_globals = Some(gbytes);
+        }
+        let need_blur = bg_bright > 0.001 && self.bg_blur > 0.001 && self.bg_tex.is_some();
+        let mut run_blur_pass = false;
+        if need_blur {
+            self.ensure_bg_blur_gpu();
+            if (self.bg_blur_built - self.bg_blur).abs() > 1e-4 {
+                if let Some(bgpu) = &self.bg_blur_gpu {
+                    let sigma = (self.bg_blur * 42.0).max(0.25);
+                    let (bw, bh) = (bgpu.size.0 as f32, bgpu.size.1 as f32);
+                    let gh = Globals { viewport: [bw, bh], sheet: [bw, bh], scale: [1.0, 0.0, 0.0, 1.0], vp: [1.0 / bw, 0.0, sigma, 0.0] };
+                    let gv = Globals { viewport: [bw, bh], sheet: [bw, bh], scale: [1.0, 0.0, 0.0, 1.0], vp: [0.0, 1.0 / bh, sigma, 0.0] };
+                    self.queue.write_buffer(&bgpu.buf_h, 0, bytemuck::bytes_of(&gh));
+                    self.queue.write_buffer(&bgpu.buf_v, 0, bytemuck::bytes_of(&gv));
+                    self.bg_blur_built = self.bg_blur;
+                    run_blur_pass = true;
+                }
+            }
+        }
         self.scratch.clear();
         for s in &frame.sprites {
             let (tint, c) = match s.tint {
@@ -263,9 +425,18 @@ impl GameRenderer {
                 ..Default::default()
             });
         }
-        let n = self.scratch.len().min(self.inst_cap);
+        let n = self.scratch.len();
+        if n > self.inst_cap {
+            self.inst_cap = n.next_power_of_two();
+            self.instances = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("instances"),
+                size: (self.inst_cap * std::mem::size_of::<Instance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         if n > 0 {
-            self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.scratch[..n]));
+            self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.scratch));
         }
         self.sinst.clear();
         for s in &frame.sliders {
@@ -276,32 +447,71 @@ impl GameRenderer {
                 misc: [s.alpha, s.body_alpha, s.z, s.z_range],
             });
         }
-        let ns = self.sinst.len().min(self.slider_cap);
+        let ns = self.sinst.len();
+        if ns > self.slider_cap {
+            self.slider_cap = ns.next_power_of_two();
+            self.slider_insts = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("slider instances"),
+                size: (self.slider_cap * std::mem::size_of::<SliderInst>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         if ns > 0 {
-            self.queue.write_buffer(&self.slider_insts, 0, bytemuck::cast_slice(&self.sinst[..ns]));
+            self.queue.write_buffer(&self.slider_insts, 0, bytemuck::cast_slice(&self.sinst));
         }
         // the exact ends of the bodies that are snaking in or being trimmed behind the ball
         self.dyn_scratch.clear();
         self.dyn_ranges.clear();
         for s in frame.sliders.iter() {
-            let mut ranges = Vec::new();
+            let mut ranges: [Option<std::ops::Range<u32>>; 2] = [None, None];
+            let mut ri = 0;
             if let Some(g) = geoms.get(s.geom).and_then(|g| g.as_ref()) {
                 for end in [s.head, s.tail].into_iter().flatten() {
-                    if self.dyn_scratch.len() + 160 > self.dyn_cap {
-                        break;
-                    }
                     let start = self.dyn_scratch.len() as u32;
                     game::scene::SliderGeom::quad_verts(end.0, end.1, end.2, g.radius, &mut self.dyn_scratch);
                     game::scene::SliderGeom::cap_verts(end.1, g.radius, &mut self.dyn_scratch);
-                    ranges.push(start..self.dyn_scratch.len() as u32);
+                    ranges[ri] = Some(start..self.dyn_scratch.len() as u32);
+                    ri += 1;
                 }
             }
             self.dyn_ranges.push(ranges);
         }
+        if self.dyn_scratch.len() > self.dyn_cap {
+            self.dyn_cap = self.dyn_scratch.len().next_power_of_two();
+            self.dyn_verts = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("slider ends"),
+                size: (self.dyn_cap * 16) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         if !self.dyn_scratch.is_empty() {
             self.queue.write_buffer(&self.dyn_verts, 0, bytemuck::cast_slice(&self.dyn_scratch));
         }
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        if run_blur_pass {
+            if let Some(bgpu) = &self.bg_blur_gpu {
+                for (target, bg) in [(&bgpu.view_a, &bgpu.bg_h), (&bgpu.view_b, &bgpu.bg_v)] {
+                    let mut bp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("bg blur"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    bp.set_pipeline(&self.bg_blur_pipe);
+                    bp.set_bind_group(0, bg, &[]);
+                    bp.draw(0..3, 0..1);
+                }
+            }
+        }
+        let has_sliders = !frame.sliders.is_empty();
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -313,13 +523,30 @@ impl GameRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: if has_sliders { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Discard }),
+                    stencil_ops: Some(wgpu::Operations { load: if has_sliders { wgpu::LoadOp::Clear(0) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Discard }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // Clip everything cleanly to the gameplay viewport rectangle so sprites/HUD never bleed over adjacent UI panels.
+            let sx = (self.vp[0].floor().max(0.0) as u32).min(self.size.0);
+            let sy = (self.vp[1].floor().max(0.0) as u32).min(self.size.1);
+            let sw = (self.vp[2].ceil().max(0.0) as u32).min(self.size.0.saturating_sub(sx));
+            let sh = (self.vp[3].ceil().max(0.0) as u32).min(self.size.1.saturating_sub(sy));
+            if sw == 0 || sh == 0 {
+                return;
+            }
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            if bg_bright > 0.001 {
+                let bg_src = if need_blur { self.bg_blur_gpu.as_ref().map(|b| &b.draw_bg) } else { self.bg_bind_group.as_ref() };
+                if let Some(bg) = bg_src {
+                    pass.set_pipeline(&self.bg_pipe);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
             pass.set_bind_group(0, &self.bind_group, &[]);
             for op in &frame.ops {
                 match op {
@@ -360,9 +587,9 @@ impl GameRenderer {
                             pass.set_vertex_buffer(0, self.verts.slice(..));
                             pass.draw(v0..v1, *si as u32..*si as u32 + 1);
                             if let Some(ranges) = self.dyn_ranges.get(*si) {
-                                if !ranges.is_empty() {
+                                if ranges[0].is_some() {
                                     pass.set_vertex_buffer(0, self.dyn_verts.slice(..));
-                                    for r in ranges {
+                                    for r in ranges.iter().flatten() {
                                         pass.draw(r.clone(), *si as u32..*si as u32 + 1);
                                     }
                                 }
@@ -371,8 +598,13 @@ impl GameRenderer {
                     }
                 }
             }
+            if let Some((_, ui_bg)) = &self.ui_bind_group {
+                pass.set_scissor_rect(0, 0, self.size.0, self.size.1);
+                pass.set_pipeline(&self.ui_blit_pipe);
+                pass.set_bind_group(0, ui_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
-        self.queue.submit(Some(enc.finish()));
     }
 }
 
@@ -535,15 +767,30 @@ fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::B
 
 /// The renderer's pipelines for `format`. They are the same for every map, and making them (compiling the shader) took tens of ms
 /// on the loading thread while holding the device, which held up the interface's frame: they are made once.
+struct BgBlurGpu {
+    _tex_a: wgpu::Texture,
+    view_a: wgpu::TextureView,
+    _tex_b: wgpu::Texture,
+    view_b: wgpu::TextureView,
+    size: (u32, u32),
+    buf_h: wgpu::Buffer,
+    buf_v: wgpu::Buffer,
+    bg_h: wgpu::BindGroup,
+    bg_v: wgpu::BindGroup,
+    draw_bg: wgpu::BindGroup,
+}
+
 #[derive(Clone)]
 struct Pipes {
+    bg_pipe: wgpu::RenderPipeline,
+    bg_blur_pipe: wgpu::RenderPipeline,
+    ui_blit_pipe: wgpu::RenderPipeline,
     sprite_pipe: wgpu::RenderPipeline,
     add_pipe: wgpu::RenderPipeline,
     prepass_pipe: wgpu::RenderPipeline,
     body_pipe: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
 }
-
 fn pipes(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipes {
     static MADE: std::sync::Mutex<Vec<(wgpu::Device, wgpu::TextureFormat, Pipes)>> = std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap();
@@ -594,6 +841,39 @@ fn pipes(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipes {
             cache: None,
         })
     };
+    let bg_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("map background"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_bg"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_bg"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: Default::default(),
+        depth_stencil: ds(wgpu::CompareFunction::Always, false),
+        multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
+    let bg_blur_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("map background blur"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_bg_blur"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let ui_blit_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ui overlay blit"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_ui_blit"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend()), write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: Default::default(),
+        depth_stencil: ds(wgpu::CompareFunction::Always, false),
+        multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
     let sprite_pipe = sprites("sprites", blend());
     let add_pipe = sprites("sprites additive", {
         let c = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
@@ -637,7 +917,7 @@ fn pipes(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipes {
         multiview_mask: None,
         cache: None,
     });
-    let p = Pipes { sprite_pipe, add_pipe, prepass_pipe, body_pipe, bgl };
+    let p = Pipes { bg_pipe, bg_blur_pipe, ui_blit_pipe, sprite_pipe, add_pipe, prepass_pipe, body_pipe, bgl };
     made.push((device.clone(), format, p.clone()));
     p
 }

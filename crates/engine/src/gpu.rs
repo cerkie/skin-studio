@@ -45,7 +45,12 @@ struct Card {
     name: String,
     /// The largest storage buffer the card binds, in bytes.
     max_binding: u64,
+    /// Compiled once for all compute entry points (recompiling the WGSL per entry point wasted tens of ms on first use).
+    shader: wgpu::ShaderModule,
     pipelines: Mutex<std::collections::HashMap<&'static str, wgpu::ComputePipeline>>,
+    /// Reusable storage and readback buffers, kept across edits so big calls avoid repeated GPU heap allocations.
+    storage_pool: Mutex<Vec<wgpu::Buffer>>,
+    read_pool: Mutex<Option<wgpu::Buffer>>,
     /// One edit on the card at a time (its memory is not shared out; another edit waits).
     busy: Mutex<()>,
 }
@@ -95,12 +100,16 @@ fn open() -> Option<Card> {
         eprintln!("gpu edits: the card was lost ({msg})");
         BROKEN.store(true, Relaxed);
     });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("edits"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
     Some(Card {
         device,
         queue,
         name: info.name.trim().to_string(),
         max_binding: (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size),
+        shader,
         pipelines: Mutex::new(Default::default()),
+        storage_pool: Mutex::new(Vec::new()),
+        read_pool: Mutex::new(None),
         busy: Mutex::new(()),
     })
 }
@@ -118,26 +127,85 @@ struct Pass<'a> {
 const GROUP: u32 = 256;
 const MAX_GROUPS: u32 = 65535;
 
+/// Guard that returns a pooled storage buffer to `Card::storage_pool` when dropped.
+struct PooledBuf<'a> {
+    card: &'a Card,
+    buf: Option<wgpu::Buffer>,
+}
+
+impl std::ops::Deref for PooledBuf<'_> {
+    type Target = wgpu::Buffer;
+    fn deref(&self) -> &wgpu::Buffer {
+        self.buf.as_ref().unwrap()
+    }
+}
+
+impl Drop for PooledBuf<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.buf.take() {
+            let mut pool = self.card.storage_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 16 {
+                pool.push(b);
+            }
+        }
+    }
+}
+
 impl Card {
     fn pipeline(&self, entry: &'static str) -> wgpu::ComputePipeline {
         let mut p = self.pipelines.lock().unwrap();
         p.entry(entry)
             .or_insert_with(|| {
-                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("edits"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &self.shader, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
             })
             .clone()
     }
 
-    fn storage(&self, data: &[u8]) -> wgpu::Buffer {
-        // (a buffer is never empty, and a multiple of 4 bytes)
-        let mut bytes = data.to_vec();
-        bytes.resize(bytes.len().max(4).next_multiple_of(4), 0);
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST })
+    fn take_storage(&self, bytes: u64) -> PooledBuf<'_> {
+        let need = bytes.max(4).next_multiple_of(4);
+        // Round allocations above 64 KB up to 64 KB multiples so pooled buffers fit nearby image sizes without fragmentation.
+        let alloc = if need > 65_536 { need.next_multiple_of(65_536).min(self.max_binding) } else { need };
+        let mut pool = self.storage_pool.lock().unwrap_or_else(|e| e.into_inner());
+        // Pick the smallest pooled buffer that fits (and isn't more than 2x oversized, to avoid hoarding VRAM).
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.size() >= need && b.size() <= alloc.saturating_mul(2).max(262_144))
+            .min_by_key(|(_, b)| b.size())
+            .map(|(i, _)| i);
+        let buf = match best {
+            Some(i) => pool.swap_remove(i),
+            None => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: alloc,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+        PooledBuf { card: self, buf: Some(buf) }
     }
 
-    fn scratch(&self, bytes: u64) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes.max(4).next_multiple_of(4), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    fn storage(&self, data: &[u8]) -> PooledBuf<'_> {
+        let buf = self.take_storage(data.len() as u64);
+        if !data.is_empty() {
+            if data.len().is_multiple_of(4) {
+                // Zero-copy upload straight from the caller's slice (avoids a 38 MB CPU Vec clone on 2048x1152 RGBA).
+                self.queue.write_buffer(&buf, 0, data);
+            } else {
+                let full = data.len() & !3;
+                if full > 0 {
+                    self.queue.write_buffer(&buf, 0, &data[..full]);
+                }
+                let mut tail = [0u8; 4];
+                tail[..data.len() - full].copy_from_slice(&data[full..]);
+                self.queue.write_buffer(&buf, full as u64, &tail);
+            }
+        }
+        buf
+    }
+
+    fn scratch(&self, bytes: u64) -> PooledBuf<'_> {
+        self.take_storage(bytes)
     }
 
     /// Records the passes, runs them, and reads `out` back into `into` (as many bytes as it holds). `None` on any error of the card's.
@@ -145,32 +213,53 @@ impl Card {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let mut enc = self.device.create_command_encoder(&Default::default());
-        // (the bind groups and their parameters live until the work is submitted)
-        let mut groups = Vec::with_capacity(passes.len());
+        // Deduplicate identical (entry, params, buffer-pointer) bind groups within one submission: e.g. `relax` repeats the exact
+        // same 2 passes 24 to 96 times, so it creates 2 bind groups + uniform buffers instead of 96.
+        let mut cache: std::collections::HashMap<(&'static str, Vec<u32>, Vec<usize>), usize> = std::collections::HashMap::new();
+        let mut unique: Vec<(wgpu::ComputePipeline, wgpu::BindGroup, wgpu::Buffer)> = Vec::new();
+        let mut order: Vec<(usize, u32)> = Vec::with_capacity(passes.len());
         for p in passes {
-            let pipe = self.pipeline(p.entry);
-            let mut params = p.params.clone();
-            // (the shader's parameter block is sixteen words)
-            params.resize(16, 0);
-            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
-            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
-            for (k, b) in p.buffers.iter().enumerate() {
-                entries.push(wgpu::BindGroupEntry { binding: k as u32 + 1, resource: b.as_entire_binding() });
-            }
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &entries });
-            groups.push((pipe, group, ubuf, p.threads));
+            let ptrs: Vec<usize> = p.buffers.iter().map(|b| (*b as *const wgpu::Buffer) as usize).collect();
+            let key = (p.entry, p.params.clone(), ptrs);
+            let id = match cache.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let pipe = self.pipeline(p.entry);
+                    let mut params = p.params.clone();
+                    // (the shader's parameter block is sixteen words)
+                    params.resize(16, 0);
+                    let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
+                    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
+                    for (k, b) in p.buffers.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry { binding: k as u32 + 1, resource: b.as_entire_binding() });
+                    }
+                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &entries });
+                    let id = unique.len();
+                    unique.push((pipe, group, ubuf));
+                    cache.insert(key, id);
+                    id
+                }
+            };
+            order.push((id, p.threads));
         }
         {
             let mut cp = enc.begin_compute_pass(&Default::default());
-            for (pipe, group, _, threads) in &groups {
+            for &(id, threads) in &order {
+                let (pipe, group, _) = &unique[id];
                 let n = threads.div_ceil(GROUP);
                 cp.set_pipeline(pipe);
                 cp.set_bind_group(0, group, &[]);
                 cp.dispatch_workgroups(n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS), 1);
             }
         }
-        let size = (into.len() as u64).next_multiple_of(4);
-        let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let size = (into.len() as u64).max(4).next_multiple_of(4);
+        let read = {
+            let mut rp = self.read_pool.lock().unwrap_or_else(|e| e.into_inner());
+            match rp.take() {
+                Some(b) if b.size() >= size => b,
+                _ => self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.next_multiple_of(65_536), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            }
+        };
         enc.copy_buffer_to_buffer(out, 0, &read, 0, Some(size));
         self.queue.submit(Some(enc.finish()));
         let errors = (pollster::block_on(memory.pop()), pollster::block_on(scope.pop()));
@@ -179,16 +268,17 @@ impl Card {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        read.map_async(wgpu::MapMode::Read, .., move |r| {
+        read.map_async(wgpu::MapMode::Read, ..size, move |r| {
             let _ = tx.send(r);
         });
         self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
         rx.recv().ok()?.ok()?;
         {
-            let view = read.get_mapped_range(..).ok()?;
+            let view = read.get_mapped_range(..size).ok()?;
             into.copy_from_slice(&view[..into.len()]);
         }
         read.unmap();
+        *self.read_pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
         RUNS.fetch_add(1, Relaxed);
         Some(())
     }
@@ -225,8 +315,8 @@ pub fn blur(src: &[f32], out: &mut [f32], w: usize, h: usize, ch: usize, k: &[f3
     let (a, tmp, kb) = (c.storage(bytemuck::cast_slice(src)), c.scratch(src.len() as u64 * 4), c.storage(bytemuck::cast_slice(k)));
     let b = c.scratch(src.len() as u64 * 4);
     let params = vec![w as u32, h as u32, ch as u32, (k.len() / 2) as u32, k.len() as u32, (edge == Edge::Clamp) as u32];
-    let n = src.len() as u32;
-    let passes = [Pass { entry: "blur_h", params: params.clone(), buffers: vec![&a, &tmp, &kb], threads: n }, Pass { entry: "blur_v", params, buffers: vec![&tmp, &b, &kb], threads: n }];
+    let (eh, ev, n) = if ch == 4 { ("blur_h4", "blur_v4", (w * h) as u32) } else { ("blur_h", "blur_v", src.len() as u32) };
+    let passes = [Pass { entry: eh, params: params.clone(), buffers: vec![&a, &tmp, &kb], threads: n }, Pass { entry: ev, params, buffers: vec![&tmp, &b, &kb], threads: n }];
     c.run(&passes, &b, bytemuck::cast_slice_mut(out)).is_some()
 }
 
@@ -293,7 +383,7 @@ pub fn nl_means(p: &[f32], out: &mut [f32], w: usize, h: usize, inv_h2: f32, a: 
             let d = if s == 0 {
                 &diff
             } else {
-                list.push(Pass { entry: "box_rows", params: params.clone(), buffers: vec![&diff, &tmp], threads: h as u32 });
+                list.push(Pass { entry: "box_rows", params: params.clone(), buffers: vec![&diff, &tmp], threads: n as u32 });
                 list.push(Pass { entry: "box_cols", params: params.clone(), buffers: vec![&tmp, &dist], threads: n as u32 });
                 &dist
             };
@@ -357,18 +447,21 @@ fn idx(g: vec3<u32>, n: vec3<u32>) -> u32 { return g.x + g.y * n.x * 256u; }
 @group(0) @binding(1) var<storage, read> b_in: array<f32>;
 @group(0) @binding(2) var<storage, read_write> b_out: array<f32>;
 @group(0) @binding(3) var<storage, read> b_k: array<f32>;
+@group(0) @binding(1) var<storage, read> b4_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> b4_out: array<vec4<f32>>;
 
 @compute @workgroup_size(256)
 fn blur_h(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = idx(g, nw);
     let w = pu(0u); let h = pu(1u); let ch = pu(2u); let r = pi(3u); let taps = pu(4u); let cl = pu(5u);
     if (i >= w * h * ch) { return; }
-    let c = i % ch; let px = i / ch; let x = i32(px % w); let y = px / w;
+    let c = select(i % ch, 0u, ch == 1u); let px = select(i / ch, i, ch == 1u);
+    let x = i32(px % w); let y = px / w; let row = y * w;
     var acc = 0.0;
     for (var k = 0u; k < taps; k = k + 1u) {
         var xx = x + i32(k) - r;
         if (cl == 1u) { xx = clamp(xx, 0, i32(w) - 1); } else if (xx < 0 || xx >= i32(w)) { continue; }
-        acc = acc + b_in[(y * w + u32(xx)) * ch + c] * b_k[k];
+        acc = acc + b_in[(row + u32(xx)) * ch + c] * b_k[k];
     }
     b_out[i] = acc;
 }
@@ -378,7 +471,8 @@ fn blur_v(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
     let i = idx(g, nw);
     let w = pu(0u); let h = pu(1u); let ch = pu(2u); let r = pi(3u); let taps = pu(4u); let cl = pu(5u);
     if (i >= w * h * ch) { return; }
-    let c = i % ch; let px = i / ch; let x = px % w; let y = i32(px / w);
+    let c = select(i % ch, 0u, ch == 1u); let px = select(i / ch, i, ch == 1u);
+    let x = px % w; let y = i32(px / w);
     var acc = 0.0;
     for (var k = 0u; k < taps; k = k + 1u) {
         var yy = y + i32(k) - r;
@@ -388,6 +482,36 @@ fn blur_v(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
     b_out[i] = acc;
 }
 
+// Vectorized RGBA blur: 4x fewer invocations and coalesced 128-bit loads/stores (no integer division by 4 per thread).
+@compute @workgroup_size(256)
+fn blur_h4(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = idx(g, nw);
+    let w = pu(0u); let h = pu(1u); let r = pi(3u); let taps = pu(4u); let cl = pu(5u);
+    if (i >= w * h) { return; }
+    let x = i32(i % w); let row = (i / w) * w;
+    var acc = vec4<f32>(0.0);
+    for (var k = 0u; k < taps; k = k + 1u) {
+        var xx = x + i32(k) - r;
+        if (cl == 1u) { xx = clamp(xx, 0, i32(w) - 1); } else if (xx < 0 || xx >= i32(w)) { continue; }
+        acc = acc + b4_in[row + u32(xx)] * b_k[k];
+    }
+    b4_out[i] = acc;
+}
+
+@compute @workgroup_size(256)
+fn blur_v4(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = idx(g, nw);
+    let w = pu(0u); let h = pu(1u); let r = pi(3u); let taps = pu(4u); let cl = pu(5u);
+    if (i >= w * h) { return; }
+    let x = i % w; let y = i32(i / w);
+    var acc = vec4<f32>(0.0);
+    for (var k = 0u; k < taps; k = k + 1u) {
+        var yy = y + i32(k) - r;
+        if (cl == 1u) { yy = clamp(yy, 0, i32(h) - 1); } else if (yy < 0 || yy >= i32(h)) { continue; }
+        acc = acc + b4_in[u32(yy) * w + x] * b_k[k];
+    }
+    b4_out[i] = acc;
+}
 // ---------------------------------------------------------------- relax: w, n, step
 @group(0) @binding(1) var<storage, read_write> r_v: array<f32>;
 @group(0) @binding(2) var<storage, read_write> r_lap: array<f32>;
@@ -439,23 +563,17 @@ fn nlm_diff(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
     n_out[i] = d * d;
 }
 
-// the box blur of radius r as the processor does it: a running sum along each row (one invocation a row), then each column summed
+// Coalesced per-pixel horizontal box sum (all w*h threads active; far faster than 1-thread-per-row serial loops on GPU).
 @compute @workgroup_size(256)
 fn box_rows(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-    let y = idx(g, nw);
+    let i = idx(g, nw);
     let w = pu(0u); let h = pu(1u); let r = pi(4u);
-    if (y >= h) { return; }
+    if (i >= w * h) { return; }
+    let x = i32(i % w); let base = (i / w) * w; let wi = i32(w) - 1;
     let inv = 1.0 / f32(2 * r + 1);
-    let base = y * w; let wi = i32(w) - 1;
-    var s = 0.0;
-    for (var k = -r; k <= r; k = k + 1) { s = s + n_src[base + u32(clamp(k, 0, wi))]; }
-    n_out[base] = s * inv;
-    for (var x = 1; x < i32(w); x = x + 1) {
-        let sub = n_src[base + u32(clamp(x - r - 1, 0, wi))];
-        let add = n_src[base + u32(clamp(x + r, 0, wi))];
-        s = s + (add - sub);
-        n_out[base + u32(x)] = s * inv;
-    }
+    var s = n_src[base + u32(clamp(x - r, 0, wi))];
+    for (var k = -r + 1; k <= r; k = k + 1) { s = s + n_src[base + u32(clamp(x + k, 0, wi))]; }
+    n_out[i] = s * inv;
 }
 
 @compute @workgroup_size(256)
