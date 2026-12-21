@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "audit"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "engine",
  "png",
@@ -1090,7 +1090,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "game"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "engine",
  "fontdue",
@@ -1942,7 +1942,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mapview"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "engine",
  "game",
@@ -2824,7 +2824,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "preview"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "game",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "preview-window"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "engine",
  "game",
@@ -3437,7 +3437,7 @@ checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
 name = "studio"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "egui",
